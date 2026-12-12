@@ -279,3 +279,64 @@ function animate() {
   renderer.render(scene, camera);
 }
 animate();
+
+
+// Directional Manifold Steering (/control/steering)
+const steerMeta = document.getElementById("steer-meta");
+const steerBtn = document.getElementById("steer-btn");
+const steerAlphaSlider = document.getElementById("steer-alpha");
+const steerAlphaLbl = document.getElementById("steer-alpha-lbl");
+
+let steerState = { enabled: false, alpha: 1.0, n_layers: 0, n_embd: 0, profile_path: null };
+
+function renderSteeringUI() {
+  steerBtn.textContent = steerState.enabled ? "STEERING ACTIVE (DISABLE)" : "ENABLE STEERING";
+  steerBtn.classList.toggle("armed", steerState.enabled);
+  steerAlphaSlider.value = String(steerState.alpha ?? 1.0);
+  steerAlphaLbl.textContent = Number(steerState.alpha ?? 1.0).toFixed(2);
+  if (steerState.n_layers > 0) {
+    const name = (steerState.profile_path || "loaded").split("/").pop();
+    steerMeta.textContent = `${name} (${steerState.n_layers}L × ${steerState.n_embd}D)`;
+  } else {
+    steerMeta.textContent = "No .npz profile loaded (run: neuroscorpion steer --profile ...)";
+  }
+}
+
+async function pollSteeringState() {
+  try {
+    const res = await fetch(`${PROXY_HTTP}/control/steering`);
+    if (res.ok) {
+      steerState = await res.json();
+      renderSteeringUI();
+    }
+  } catch (_) {}
+}
+
+async function pushSteeringState() {
+  try {
+    const res = await fetch(`${PROXY_HTTP}/control/steering`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: steerState.enabled, alpha: steerState.alpha }),
+    });
+    if (res.ok) {
+      steerState = await res.json();
+      renderSteeringUI();
+    }
+  } catch (_) {}
+}
+
+steerBtn.addEventListener("click", () => {
+  steerState.enabled = !steerState.enabled;
+  renderSteeringUI();
+  pushSteeringState();
+});
+
+steerAlphaSlider.addEventListener("input", () => {
+  steerState.alpha = parseFloat(steerAlphaSlider.value);
+  steerAlphaLbl.textContent = steerState.alpha.toFixed(2);
+  pushSteeringState();
+});
+
+pollSteeringState();
+setInterval(pollSteeringState, 4000);

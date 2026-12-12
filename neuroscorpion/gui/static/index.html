@@ -161,6 +161,15 @@
       <div id="intervention-controls"></div>
     </div>
     <div class="card">
+      <h3>Directional Steering (&alpha;)</h3>
+      <div id="steer-meta" style="color:#94a3b8;margin-bottom:6px;">No .npz steering profile loaded.</div>
+      <div style="display:flex; gap:8px; align-items:center; margin-bottom:6px;">
+        <button id="steer-btn">ENABLE STEERING</button>
+        <span>&alpha; = <strong id="steer-alpha-lbl">1.00</strong></span>
+      </div>
+      <input id="steer-alpha" class="ctrl-slider" type="range" min="-2.0" max="2.0" step="0.05" value="1.0" />
+    </div>
+    <div class="card">
       <h3>Selected Node Inspector</h3>
       <div id="node-inspector">Click any 3D node to inspect its region, depth, and quant target.</div>
     </div>

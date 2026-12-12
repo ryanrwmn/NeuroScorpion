@@ -7,148 +7,135 @@ import json
 from typing import Any
 
 import websockets
-from rich.panel import Panel
-from rich.table import Table
 from rich.text import Text
 from textual.app import App, ComposeResult
-from textual.containers import Vertical
-from textual.widgets import Footer, Header, RichLog, Static
+from textual.containers import VerticalScroll
+from textual.widgets import DataTable, Footer, Header, Static
+
+REGION_ORDER = ("R1_LEXICAL", "R2_COMMON_SENSE", "R3_LOGIC_BANKS", "R4_SYNTHESIS")
+MAX_STREAM_CHARS = 8000
 
 
-def _energy_bar(value: float, width: int = 18) -> str:
-    clamped = max(0.0, min(1.0, value))
+def _energy_bar(energy: float, width: int = 18) -> str:
+    clamped = max(0.0, min(1.0, energy))
     filled = int(round(clamped * width))
     return "█" * filled + "░" * (width - filled)
 
 
 class NeuroScorpionTUI(App[None]):
-    """Narrow-friendly live telemetry monitor for R1-R4 neural regions."""
-
     TITLE = "NeuroScorpion // 4D Neural Telemetry"
     BINDINGS = [
         ("q", "quit", "Quit"),
-        ("c", "clear_log", "Clear Stream"),
+        ("c", "clear_stream", "Clear Stream"),
     ]
 
     CSS = """
     Screen {
-        background: #0b0f17;
-        color: #e2e8f0;
+        layout: vertical;
+        background: #060911;
     }
-    #status_bar {
-        height: auto;
+    #stats-bar {
+        height: 4;
         padding: 0 1;
-        border: solid #1e293b;
-        background: #111827;
+        border: round #1e293b;
+        color: #38bdf8;
     }
-    #regions_panel {
-        height: auto;
-        padding: 0 1;
-        border: solid #1e293b;
-        background: #0f172a;
+    #region-table {
+        height: 8;
+        border: round #1e293b;
     }
-    #token_stream {
+    #token-scroll {
         height: 1fr;
-        border: solid #1e293b;
-        background: #090d14;
+        border: round #1e293b;
         padding: 0 1;
+    }
+    #token-stream {
+        width: 100%;
     }
     """
 
     def __init__(self, ws_url: str = "ws://127.0.0.1:8081/ws/telemetry") -> None:
         super().__init__()
         self.ws_url = ws_url
-        self._connected = False
-        self._last_frame: dict[str, Any] | None = None
+        self._stream_text = Text()
+        self._last_regions: dict[str, dict[str, Any]] = {}
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True)
-        with Vertical():
-            yield Static(id="status_bar")
-            yield Static(id="regions_panel")
-            yield RichLog(id="token_stream", highlight=False, markup=True, wrap=True)
+        yield Static("[yellow]Connecting to telemetry proxy...[/yellow]", id="stats-bar")
+        yield DataTable(id="region-table")
+        with VerticalScroll(id="token-scroll"):
+            yield Static("", id="token-stream")
         yield Footer()
 
     def on_mount(self) -> None:
-        self._render_status("CONNECTING", self.ws_url)
-        self._render_regions({})
-        self.run_worker(self._ws_loop(), exclusive=True)
+        table = self.query_one("#region-table", DataTable)
+        table.border_title = "Functional Neural Regions (R1-R4)"
+        table.cursor_type = "none"
+        table.add_columns("Region", "Energy", "Score", "Quant Target", "Experts")
+        for rid in REGION_ORDER:
+            table.add_row(rid, _energy_bar(0.0), "0.00", "-", "-", key=rid)
 
-    def action_clear_log(self) -> None:
-        self.query_one("#token_stream", RichLog).clear()
+        self.run_worker(self._consume_ws(), exclusive=True)
 
-    def _render_status(self, state: str, detail: str = "") -> None:
-        widget = self.query_one("#status_bar", Static)
-        f = self._last_frame or {}
-        color = "green" if state == "LIVE" else ("yellow" if state == "CONNECTING" else "red")
-        vram_u = f.get("vram_used_mb", 0.0)
-        vram_t = f.get("vram_total_mb", 0.0)
-        ram_u = f.get("ram_used_mb", 0.0)
-        tps = f.get("tokens_per_sec", 0.0)
-        ent = f.get("entropy", 0.0)
-        prob = f.get("top_prob", 1.0)
-        src = f.get("source", "idle")
-        step = f.get("step", 0)
+    def action_clear_stream(self) -> None:
+        self._stream_text = Text()
+        self.query_one("#token-stream", Static).update(self._stream_text)
 
-        txt = Text()
-        txt.append(f"[{state}] ", style=f"bold {color}")
-        txt.append(f"Step:{step}  ", style="bold cyan")
-        txt.append(f"Tap:{src}  ", style="magenta")
-        txt.append(f"TPS:{tps:.1f}  ", style="green")
-        txt.append(f"H:{ent:.2f}b  ", style="yellow")
-        txt.append(f"P1:{prob:.2f}\n", style="white")
-        txt.append(f"VRAM: {vram_u:.0f}/{vram_t:.0f} MiB  |  RAM: {ram_u:.0f} MiB", style="dim")
-        if detail:
-            txt.append(f"  |  {detail}", style="dim cyan")
-        widget.update(txt)
-
-    def _render_regions(self, regions: dict[str, Any]) -> None:
-        widget = self.query_one("#regions_panel", Static)
-        table = Table(expand=True, box=None, padding=(0, 1))
-        table.add_column("Region", style="bold cyan", no_wrap=True)
-        table.add_column("Energy", no_wrap=True)
-        table.add_column("Quant Target", style="dim")
-        table.add_column("Experts", style="yellow")
-
-        if not regions:
-            table.add_row("Waiting for telemetry...", _energy_bar(0.0), "-", "-")
-        else:
-            for rid, info in regions.items():
-                energy = float(info.get("energy", 0.0))
-                bar = _energy_bar(energy)
-                bar_style = "green" if energy < 0.55 else ("yellow" if energy < 0.80 else "bold red")
-                experts = info.get("active_experts") or []
-                exp_str = ",".join(str(e) for e in experts[:6]) if experts else "-"
-                table.add_row(
-                    rid,
-                    f"[{bar_style}]{bar}[/{bar_style}] {energy:.2f}",
-                    str(info.get("target_quant", "")),
-                    exp_str,
-                )
-        widget.update(Panel(table, title="Functional Neural Regions (R1-R4)", border_style="#334155"))
-
-    async def _ws_loop(self) -> None:
-        stream_log = self.query_one("#token_stream", RichLog)
+    async def _consume_ws(self) -> None:
         while True:
             try:
                 async with websockets.connect(self.ws_url) as ws:
-                    self._connected = True
-                    self._render_status("LIVE", self.ws_url)
                     async for raw in ws:
                         frame = json.loads(raw)
-                        self._last_frame = frame
-                        self._render_status("LIVE")
-                        self._render_regions(frame.get("regions") or {})
-                        tok = frame.get("token", "")
-                        if tok:
-                            ent = frame.get("entropy", 0.0)
-                            color = "green" if ent < 1.0 else ("yellow" if ent < 2.2 else "red")
-                            safe_tok = tok.replace("[", r"\[")
-                            stream_log.write(f"[{color}]{safe_tok}[/{color}]", scroll_end=True)
+                        self._apply_frame(frame)
             except Exception as exc:
-                self._connected = False
-                self._render_status("RECONNECTING", str(exc)[:48])
+                self.query_one("#stats-bar", Static).update(
+                    f"[red]DISCONNECTED[/red] ({self.ws_url}) — {exc}"
+                )
                 await asyncio.sleep(1.5)
+
+    def _apply_frame(self, frame: dict[str, Any]) -> None:
+        step = frame.get("step", 0)
+        source = frame.get("source", "idle")
+        tps = float(frame.get("tokens_per_sec", 0.0))
+        entropy = float(frame.get("entropy", 0.0))
+        top_prob = float(frame.get("top_prob", 1.0))
+        vram_u = float(frame.get("vram_used_mb", 0.0))
+        vram_t = float(frame.get("vram_total_mb", 0.0))
+        ram_u = float(frame.get("ram_used_mb", 0.0))
+
+        self.query_one("#stats-bar", Static).update(
+            f"[bold green][LIVE][/bold green] Step:{step}  Tap:[cyan]{source}[/cyan]  "
+            f"TPS:[bold]{tps:.1f}[/bold]  H:{entropy:.2f}b  P1:{top_prob:.2f}\n"
+            f"VRAM: {vram_u:.0f}/{vram_t:.0f} MiB  |  RAM: {ram_u:.0f} MiB"
+        )
+
+        regions = frame.get("regions") or {}
+        if source != "idle" and regions:
+            self._last_regions = regions
+        active_regions = regions if source != "idle" else (self._last_regions or regions)
+
+        table = self.query_one("#region-table", DataTable)
+        for rid in REGION_ORDER:
+            info = active_regions.get(rid) or {}
+            energy = float(info.get("energy", 0.0))
+            quant = str(info.get("target_quant", "-"))
+            exps = info.get("active_experts") or []
+            exp_str = ",".join(str(e) for e in exps[:6]) if exps else "-"
+            table.update_cell(rid, "Energy", _energy_bar(energy))
+            table.update_cell(rid, "Score", f"{energy:.2f}")
+            table.update_cell(rid, "Quant Target", quant)
+            table.update_cell(rid, "Experts", exp_str)
+
+        tok = frame.get("token") or ""
+        if tok:
+            style = "green" if entropy < 1.0 else ("yellow" if entropy < 2.2 else "red")
+            self._stream_text.append(tok, style=style)
+            if len(self._stream_text.plain) > MAX_STREAM_CHARS:
+                self._stream_text = self._stream_text[-MAX_STREAM_CHARS:]
+            self.query_one("#token-stream", Static).update(self._stream_text)
+            self.query_one("#token-scroll", VerticalScroll).scroll_end(animate=False)
 
 
 def run_tui(ws_url: str = "ws://127.0.0.1:8081/ws/telemetry") -> None:
