@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
+import tempfile
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -10,19 +12,23 @@ from typing import Any
 
 import httpx
 
-from neuroscorpion.proxy.llamacpp_hook import SystemMetricsSampler
 from neuroscorpion.proxy.launcher import LlamaServerConfig, build_llama_server_cmd
+from neuroscorpion.proxy.llamacpp_hook import SystemMetricsSampler
+
+MOE_CACHE_LINE_RE = re.compile(r"llama_moe_cache:\s*(.+)")
 
 
 @dataclass
 class TuneCandidateResult:
     n_cpu_moe: int | None  # None represents full --cpu-moe
     cpu_moe_flag: bool
+    moe_cache_cpu_share: float
     vram_used_mb: float
     vram_total_mb: float
     tokens_per_sec: float
     ok: bool
     error: str | None = None
+    cache_stats: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -84,6 +90,14 @@ def _measure_tps(url: str, max_tokens: int = 24) -> float:
     return round(comp_tokens / elapsed, 2)
 
 
+def _extract_cache_stats(log_path: Path) -> str | None:
+    if not log_path.exists():
+        return None
+    text = log_path.read_text(encoding="utf-8", errors="replace")
+    matches = MOE_CACHE_LINE_RE.findall(text)
+    return matches[-1].strip() if matches else None
+
+
 def sweep_moe_offload(
     llama_server_bin: Path,
     model_path: Path,
@@ -91,6 +105,7 @@ def sweep_moe_offload(
     max_vram_mb: float = 5400.0,
     ctx_size: int = 4096,
     moe_cache_mib: int = 512,
+    moe_cache_cpu_share: float = 0.0,
     kv_quant: str | None = "q8_0",
     step: int = 4,
     port: int = 18080,
@@ -100,79 +115,104 @@ def sweep_moe_offload(
     sampler = SystemMetricsSampler(interval_sec=0.1)
     candidates = generate_n_cpu_moe_candidates(total_layers=total_layers, step=step)
     results: list[TuneCandidateResult] = []
+    clamped_share = max(0.0, min(1.0, float(moe_cache_cpu_share)))
 
-    for n_cpu in candidates:
-        use_all_cpu = n_cpu is None
-        cfg = LlamaServerConfig(
-            binary=llama_server_bin,
-            model=model_path,
-            host="127.0.0.1",
-            port=port,
-            ngl=99,
-            ctx_size=ctx_size,
-            flash_attn=True,
-            cpu_moe=use_all_cpu,
-            n_cpu_moe=None if use_all_cpu else n_cpu,
-            moe_cache_mib=moe_cache_mib,
-            kv_quant=kv_quant,
-            fit_off=True,
-        )
-        cmd = build_llama_server_cmd(cfg)
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        try:
-            ready = _wait_for_server(base_url, timeout_sec=50.0)
-            if not ready:
-                results.append(
-                    TuneCandidateResult(
-                        n_cpu_moe=n_cpu,
-                        cpu_moe_flag=use_all_cpu,
-                        vram_used_mb=0.0,
-                        vram_total_mb=0.0,
-                        tokens_per_sec=0.0,
-                        ok=False,
-                        error="server failed readiness check",
+    with tempfile.TemporaryDirectory(prefix="ns_tune_") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        for idx, n_cpu in enumerate(candidates):
+            use_all_cpu = n_cpu is None
+            log_file = tmp_path / f"cand_{idx}.log"
+            cfg = LlamaServerConfig(
+                binary=llama_server_bin,
+                model=model_path,
+                host="127.0.0.1",
+                port=port,
+                ngl=99,
+                ctx_size=ctx_size,
+                flash_attn=True,
+                cpu_moe=use_all_cpu,
+                n_cpu_moe=None if use_all_cpu else n_cpu,
+                moe_cache_mib=moe_cache_mib,
+                kv_quant=kv_quant,
+                fit_off=True,
+            )
+            cmd = build_llama_server_cmd(cfg)
+            if moe_cache_mib > 0 and clamped_share > 0.0:
+                cmd.extend(["--moe-cache-cpu-share", f"{clamped_share:.2f}"])
+            if moe_cache_mib > 0:
+                cmd.extend(["-lv", "4"])
+
+            with log_file.open("wb") as log_fp:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=log_fp,
+                    stderr=subprocess.STDOUT,
+                )
+                try:
+                    ready = _wait_for_server(base_url, timeout_sec=50.0)
+                    if not ready:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=3.0)
+                        results.append(
+                            TuneCandidateResult(
+                                n_cpu_moe=n_cpu,
+                                cpu_moe_flag=use_all_cpu,
+                                moe_cache_cpu_share=clamped_share,
+                                vram_used_mb=0.0,
+                                vram_total_mb=0.0,
+                                tokens_per_sec=0.0,
+                                ok=False,
+                                error="server failed readiness check",
+                                cache_stats=_extract_cache_stats(log_file),
+                            )
+                        )
+                        continue
+
+                    vram_u, vram_t, _ = sampler.sample()
+                    tps = _measure_tps(base_url, max_tokens=24)
+                    within_budget = (max_vram_mb <= 0.0) or (vram_u <= max_vram_mb)
+                    results.append(
+                        TuneCandidateResult(
+                            n_cpu_moe=n_cpu,
+                            cpu_moe_flag=use_all_cpu,
+                            moe_cache_cpu_share=clamped_share,
+                            vram_used_mb=round(vram_u, 1),
+                            vram_total_mb=round(vram_t, 1),
+                            tokens_per_sec=tps,
+                            ok=within_budget,
+                            error=None if within_budget else f"VRAM {vram_u:.0f} MiB > cap {max_vram_mb:.0f} MiB",
+                        )
                     )
-                )
-                continue
+                except Exception as exc:
+                    results.append(
+                        TuneCandidateResult(
+                            n_cpu_moe=n_cpu,
+                            cpu_moe_flag=use_all_cpu,
+                            moe_cache_cpu_share=clamped_share,
+                            vram_used_mb=0.0,
+                            vram_total_mb=0.0,
+                            tokens_per_sec=0.0,
+                            ok=False,
+                            error=str(exc),
+                        )
+                    )
+                finally:
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=8.0)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=4.0)
+                    time.sleep(0.5)
 
-            vram_u, vram_t, _ = sampler.sample()
-            tps = _measure_tps(base_url, max_tokens=24)
-            within_budget = (max_vram_mb <= 0.0) or (vram_u <= max_vram_mb)
-            results.append(
-                TuneCandidateResult(
-                    n_cpu_moe=n_cpu,
-                    cpu_moe_flag=use_all_cpu,
-                    vram_used_mb=round(vram_u, 1),
-                    vram_total_mb=round(vram_t, 1),
-                    tokens_per_sec=tps,
-                    ok=within_budget,
-                    error=None if within_budget else f"VRAM {vram_u:.0f} MiB > cap {max_vram_mb:.0f} MiB",
-                )
-            )
-        except Exception as exc:
-            results.append(
-                TuneCandidateResult(
-                    n_cpu_moe=n_cpu,
-                    cpu_moe_flag=use_all_cpu,
-                    vram_used_mb=0.0,
-                    vram_total_mb=0.0,
-                    tokens_per_sec=0.0,
-                    ok=False,
-                    error=str(exc),
-                )
-            )
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=8.0)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=4.0)
-            time.sleep(0.5)
+            # Populate llama_moe_cache summary emitted on clean server shutdown
+            if results and results[-1].cache_stats is None:
+                results[-1].cache_stats = _extract_cache_stats(log_file)
 
     viable = [r for r in results if r.ok and r.tokens_per_sec > 0]
     best = max(viable, key=lambda r: r.tokens_per_sec) if viable else None

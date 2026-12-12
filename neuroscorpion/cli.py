@@ -502,6 +502,7 @@ def tune(
     max_vram_mb: float = typer.Option(5400.0, help="Target VRAM ceiling in MiB (leaves headroom for KV/display)"),
     ctx_size: int = typer.Option(4096, "--ctx-size", "-c", help="Context window size"),
     moe_cache_mib: int = typer.Option(512, help="GPU cache size (MiB) for CPU-resident MoE experts"),
+    moe_cache_cpu_share: float = typer.Option(0.0, help="Share (0.0-1.0) of MoE cache misses computed on CPU"),
     kv_quant: Optional[str] = typer.Option("q8_0", help="KV cache quant type (e.g. q8_0 or none)"),
     step: int = typer.Option(4, help="Step size when sweeping --n-cpu-moe"),
     out_json: Optional[Path] = typer.Option(None, help="Optional path to write sweep results JSON"),
@@ -525,6 +526,7 @@ def tune(
         max_vram_mb=max_vram_mb,
         ctx_size=ctx_size,
         moe_cache_mib=moe_cache_mib,
+        moe_cache_cpu_share=moe_cache_cpu_share,
         kv_quant=norm_kv,
         step=step,
     )
