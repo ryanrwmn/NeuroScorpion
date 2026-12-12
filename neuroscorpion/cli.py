@@ -493,5 +493,87 @@ def steer(
     console.print_json(data=resp.json())
 
 
+
+
+@app.command()
+def tune(
+    model: Path = typer.Option(..., "--model", "-m", help="Path to MoE GGUF checkpoint"),
+    layers: int = typer.Option(48, help="Total transformer layers in the MoE model"),
+    max_vram_mb: float = typer.Option(5400.0, help="Target VRAM ceiling in MiB (leaves headroom for KV/display)"),
+    ctx_size: int = typer.Option(4096, "--ctx-size", "-c", help="Context window size"),
+    moe_cache_mib: int = typer.Option(512, help="GPU cache size (MiB) for CPU-resident MoE experts"),
+    kv_quant: Optional[str] = typer.Option("q8_0", help="KV cache quant type (e.g. q8_0 or none)"),
+    step: int = typer.Option(4, help="Step size when sweeping --n-cpu-moe"),
+    out_json: Optional[Path] = typer.Option(None, help="Optional path to write sweep results JSON"),
+) -> None:
+    """Sweep --n-cpu-moe splits to maximize tokens/sec within a VRAM budget."""
+    import json
+    from neuroscorpion.calib.moe_tuner import sweep_moe_offload
+
+    if not model.exists():
+        console.print(f"[red]Model file not found: {model}[/red]")
+        raise typer.Exit(1)
+
+    norm_kv = None if (kv_quant is None or kv_quant.lower() in ("none", "off", "")) else kv_quant
+    console.print(
+        f"[cyan]Sweeping --n-cpu-moe on {model.name} ({layers} layers, VRAM cap {max_vram_mb:.0f} MiB)...[/cyan]"
+    )
+    best, results = sweep_moe_offload(
+        llama_server_bin=LLAMA_BIN_DIR / "llama-server",
+        model_path=model,
+        total_layers=layers,
+        max_vram_mb=max_vram_mb,
+        ctx_size=ctx_size,
+        moe_cache_mib=moe_cache_mib,
+        kv_quant=norm_kv,
+        step=step,
+    )
+
+    table = Table(title="MoE Hybrid Offload Sweep (--n-cpu-moe)")
+    table.add_column("Split", style="cyan")
+    table.add_column("VRAM (MiB)", justify="right")
+    table.add_column("Speed", justify="right", style="bold green")
+    table.add_column("Status")
+
+    for r in results:
+        label = "--cpu-moe (all)" if r.cpu_moe_flag else f"--n-cpu-moe {r.n_cpu_moe}"
+        vram_str = f"{r.vram_used_mb:.0f}/{r.vram_total_mb:.0f}" if r.vram_total_mb > 0 else "-"
+        tps_str = f"{r.tokens_per_sec:.2f} tk/s" if r.tokens_per_sec > 0 else "-"
+        status_str = "[green]OK[/green]" if r.ok else f"[yellow]{r.error or 'SKIP'}[/yellow]"
+        table.add_row(label, vram_str, tps_str, status_str)
+
+    console.print(table)
+
+    if out_json is not None:
+        out_json.parent.mkdir(parents=True, exist_ok=True)
+        out_json.write_text(
+            json.dumps(
+                {
+                    "best": best.to_dict() if best else None,
+                    "results": [r.to_dict() for r in results],
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        console.print(f"[green]Saved sweep report -> {out_json}[/green]")
+
+    if best is None:
+        console.print("[red]No candidate fit within the VRAM budget.[/red]")
+        raise typer.Exit(1)
+
+    split_flag = "--cpu-moe" if best.cpu_moe_flag else f"--n-cpu-moe {best.n_cpu_moe}"
+    kv_flag = f" --kv-quant {norm_kv}" if norm_kv else ""
+    console.print(
+        f"\n[bold green]Best split:[/bold green] {split_flag} "
+        f"({best.tokens_per_sec:.2f} tk/s @ {best.vram_used_mb:.0f} MiB VRAM)"
+    )
+    console.print(
+        f"[cyan]Launch command:[/cyan]\n"
+        f"uv run neuroscorpion launch --model {model} --layers {layers} "
+        f"--ctx-size {ctx_size} {split_flag} --moe-cache-mib {moe_cache_mib}{kv_flag} --fit-off"
+    )
+
+
 if __name__ == "__main__":
     app()
