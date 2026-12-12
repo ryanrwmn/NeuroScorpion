@@ -503,6 +503,7 @@ def tune(
     ctx_size: int = typer.Option(4096, "--ctx-size", "-c", help="Context window size"),
     moe_cache_mib: int = typer.Option(512, help="GPU cache size (MiB) for CPU-resident MoE experts"),
     moe_cache_cpu_share: float = typer.Option(0.0, help="Share (0.0-1.0) of MoE cache misses computed on CPU"),
+    sweep_shares: Optional[str] = typer.Option(None, help="Comma-separated CPU cache-miss shares to sweep, e.g. 0.0,0.5,0.95"),
     kv_quant: Optional[str] = typer.Option("q8_0", help="KV cache quant type (e.g. q8_0 or none)"),
     step: int = typer.Option(4, help="Step size when sweeping --n-cpu-moe"),
     out_json: Optional[Path] = typer.Option(None, help="Optional path to write sweep results JSON"),
@@ -527,6 +528,7 @@ def tune(
         ctx_size=ctx_size,
         moe_cache_mib=moe_cache_mib,
         moe_cache_cpu_share=moe_cache_cpu_share,
+        sweep_shares=sweep_shares,
         kv_quant=norm_kv,
         step=step,
     )
@@ -538,7 +540,8 @@ def tune(
     table.add_column("Status")
 
     for r in results:
-        label = "--cpu-moe (all)" if r.cpu_moe_flag else f"--n-cpu-moe {r.n_cpu_moe}"
+        share_tag = f" [share={r.moe_cache_cpu_share:.2f}]" if moe_cache_mib > 0 and (sweep_shares or r.moe_cache_cpu_share > 0) else ""
+        label = ("--cpu-moe (all)" if r.cpu_moe_flag else f"--n-cpu-moe {r.n_cpu_moe}") + share_tag
         vram_str = f"{r.vram_used_mb:.0f}/{r.vram_total_mb:.0f}" if r.vram_total_mb > 0 else "-"
         tps_str = f"{r.tokens_per_sec:.2f} tk/s" if r.tokens_per_sec > 0 else "-"
         status_str = "[green]OK[/green]" if r.ok else f"[yellow]{r.error or 'SKIP'}[/yellow]"
