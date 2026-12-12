@@ -502,6 +502,7 @@ def tune(
     max_vram_mb: float = typer.Option(5400.0, help="Target VRAM ceiling in MiB (leaves headroom for KV/display)"),
     ctx_size: int = typer.Option(4096, "--ctx-size", "-c", help="Context window size"),
     moe_cache_mib: int = typer.Option(512, help="GPU cache size (MiB) for CPU-resident MoE experts"),
+    sweep_cache_mib: Optional[str] = typer.Option(None, help="Comma-separated GPU MoE cache sizes (MiB) to sweep, e.g. 512,1536"),
     moe_cache_cpu_share: float = typer.Option(0.0, help="Share (0.0-1.0) of MoE cache misses computed on CPU"),
     sweep_shares: Optional[str] = typer.Option(None, help="Comma-separated CPU cache-miss shares to sweep, e.g. 0.0,0.5,0.95"),
     kv_quant: Optional[str] = typer.Option("q8_0", help="KV cache quant type (e.g. q8_0 or none)"),
@@ -527,6 +528,7 @@ def tune(
         max_vram_mb=max_vram_mb,
         ctx_size=ctx_size,
         moe_cache_mib=moe_cache_mib,
+        sweep_cache_mib=sweep_cache_mib,
         moe_cache_cpu_share=moe_cache_cpu_share,
         sweep_shares=sweep_shares,
         kv_quant=norm_kv,
@@ -540,8 +542,13 @@ def tune(
     table.add_column("Status")
 
     for r in results:
-        share_tag = f" [share={r.moe_cache_cpu_share:.2f}]" if moe_cache_mib > 0 and (sweep_shares or r.moe_cache_cpu_share > 0) else ""
-        label = ("--cpu-moe (all)" if r.cpu_moe_flag else f"--n-cpu-moe {r.n_cpu_moe}") + share_tag
+        tags: list[str] = []
+        if r.moe_cache_mib > 0 and (sweep_cache_mib or r.moe_cache_mib != moe_cache_mib):
+            tags.append(f"cache={r.moe_cache_mib}MiB")
+        if r.moe_cache_mib > 0 and (sweep_shares or r.moe_cache_cpu_share > 0):
+            tags.append(f"share={r.moe_cache_cpu_share:.2f}")
+        tag_str = f" [{' '.join(tags)}]" if tags else ""
+        label = ("--cpu-moe (all)" if r.cpu_moe_flag else f"--n-cpu-moe {r.n_cpu_moe}") + tag_str
         vram_str = f"{r.vram_used_mb:.0f}/{r.vram_total_mb:.0f}" if r.vram_total_mb > 0 else "-"
         tps_str = f"{r.tokens_per_sec:.2f} tk/s" if r.tokens_per_sec > 0 else "-"
         status_str = "[green]OK[/green]" if r.ok else f"[yellow]{r.error or 'SKIP'}[/yellow]"
@@ -576,7 +583,7 @@ def tune(
     console.print(
         f"[cyan]Launch command:[/cyan]\n"
         f"uv run neuroscorpion launch --model {model} --layers {layers} "
-        f"--ctx-size {ctx_size} {split_flag} --moe-cache-mib {moe_cache_mib}{kv_flag} --fit-off"
+        f"--ctx-size {ctx_size} {split_flag} --moe-cache-mib {best.moe_cache_mib}{kv_flag} --fit-off"
     )
 
 
