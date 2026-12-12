@@ -1,4 +1,4 @@
-"""Build llama-server launch commands with hybrid VRAM+RAM MoE offload flags."""
+"""Build llama-server launch commands with hybrid VRAM+RAM MoE offload and cache flags."""
 
 from __future__ import annotations
 
@@ -18,6 +18,8 @@ class LlamaServerConfig:
     cpu_moe: bool = False
     n_cpu_moe: int | None = None
     moe_cache_mib: int = 0
+    moe_cache_cpu_share: float = 0.0
+    verbose_cache_stats: bool = False
     kv_quant: str | None = None
     fit_off: bool = False
     override_tensor: str | None = None
@@ -48,6 +50,11 @@ def build_llama_server_cmd(cfg: LlamaServerConfig) -> list[str]:
         cmd.extend(["--n-cpu-moe", str(cfg.n_cpu_moe)])
     if cfg.moe_cache_mib > 0:
         cmd.extend(["--moe-cache-mib", str(cfg.moe_cache_mib)])
+        share = max(0.0, min(1.0, float(cfg.moe_cache_cpu_share)))
+        if share > 0.0:
+            cmd.extend(["--moe-cache-cpu-share", f"{share:.2f}"])
+        if cfg.verbose_cache_stats:
+            cmd.extend(["-lv", "4"])
     if cfg.kv_quant:
         cmd.extend(["-ctk", cfg.kv_quant, "-ctv", cfg.kv_quant])
     if cfg.override_tensor:

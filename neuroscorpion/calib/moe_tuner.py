@@ -277,3 +277,14 @@ def sweep_moe_offload(
 
     best = select_best_candidate(results, near_tie_tolerance=0.05)
     return best, results
+
+
+def load_tune_profile(profile_path: Path) -> dict[str, Any]:
+    """Load a JSON sweep report produced by `neuroscorpion tune --out-json` and return its `best` entry."""
+    import json
+
+    payload = json.loads(profile_path.read_text(encoding="utf-8"))
+    best = payload.get("best") if isinstance(payload, dict) else None
+    if not isinstance(best, dict):
+        raise ValueError(f"No viable `best` candidate found in {profile_path}")
+    return best

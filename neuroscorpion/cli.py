@@ -177,6 +177,7 @@ def launch(
     kv_quant: Optional[str] = typer.Option(None, "--kv-quant", help="Quantize KV cache (e.g. q8_0) to save VRAM"),
     fit_off: bool = typer.Option(False, "--fit-off", help="Pass -fit off to llama-server for deterministic tuning"),
     override_tensor: Optional[str] = typer.Option(None, "-ot", "--override-tensor", help="Raw llama-server -ot regex"),
+    tune_profile: Optional[Path] = typer.Option(None, "--tune-profile", help="Apply winning split/cache settings from a `neuroscorpion tune --out-json` report"),
     ngl: int = typer.Option(99, help="GPU layers to offload"),
     ctx_size: int = typer.Option(4096, help="Context size"),
     proxy_port: int = typer.Option(8081, help="OpenAI proxy port"),

@@ -50,3 +50,27 @@ def test_select_best_prefers_lowest_cpu_share_within_five_percent() -> None:
     assert best is not None
     assert best.moe_cache_cpu_share == 0.0
     assert best.tokens_per_sec == 28.8
+
+
+def test_load_tune_profile_roundtrip(tmp_path) -> None:
+    import json
+    from neuroscorpion.calib.moe_tuner import load_tune_profile
+
+    report = tmp_path / "tune_report.json"
+    report.write_text(
+        json.dumps(
+            {
+                "best": {
+                    "n_cpu_moe": 36,
+                    "cpu_moe_flag": False,
+                    "moe_cache_mib": 1024,
+                    "moe_cache_cpu_share": 0.0,
+                    "tokens_per_sec": 34.5,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_tune_profile(report)
+    assert loaded["n_cpu_moe"] == 36
+    assert loaded["moe_cache_mib"] == 1024
