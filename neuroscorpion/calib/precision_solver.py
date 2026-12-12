@@ -27,6 +27,22 @@ QUANT_SPECS: dict[str, tuple[float, float]] = {
     "Q8_0":    (8.50, 0.005),
 }
 
+GGML_TENSOR_TYPE_MAP: dict[str, str] = {
+    "IQ2_XXS": "iq2_xxs",
+    "Q2_K": "q2_k",
+    "IQ3_XXS": "iq3_xxs",
+    "Q3_K_M": "q3_k",
+    "Q4_K_M": "q4_k",
+    "Q5_K_M": "q5_k",
+    "Q6_K": "q6_k",
+    "Q8_0": "q8_0",
+}
+
+
+def _to_ggml_type(q_name: str) -> str:
+    return GGML_TENSOR_TYPE_MAP.get(q_name, q_name.lower())
+
+
 QUANT_ORDER = list(QUANT_SPECS.keys())
 
 
@@ -199,24 +215,24 @@ def solve_mixed_precision(
     # Emit llama-quantize --tensor-type arguments
     tt_args: list[str] = []
     if "token_embd" in locks:
-        tt_args.extend(["--tensor-type", f"token_embd\\.weight={locks['token_embd']}"])
+        tt_args.extend(["--tensor-type", f"token_embd\\.weight={_to_ggml_type(locks['token_embd'])}"])
     if "output" in locks:
-        tt_args.extend(["--tensor-type", f"output\\.weight={locks['output']}"])
+        tt_args.extend(["--tensor-type", f"output\\.weight={_to_ggml_type(locks['output'])}"])
     if "ffn_gate_inp" in locks:
-        tt_args.extend(["--tensor-type", f"ffn_gate_inp\\.weight={locks['ffn_gate_inp']}"])
+        tt_args.extend(["--tensor-type", f"ffn_gate_inp\\.weight={_to_ggml_type(locks['ffn_gate_inp'])}"])
     if outlier_tensor_locks:
         for t_name, q_type in sorted(outlier_tensor_locks.items()):
             escaped = t_name.replace(".", "\\.")
-            tt_args.extend(["--tensor-type", f"{escaped}={q_type}"])
+            tt_args.extend(["--tensor-type", f"{escaped}={_to_ggml_type(q_type)}"])
 
     for layer_idx in sorted(layer_quants):
         q_label = layer_quants[layer_idx]
         if "/" in q_label:
             q_attn, q_exp = q_label.split("/", 1)
-            tt_args.extend(["--tensor-type", f"blk\\.{layer_idx}\\.attn_={q_attn}"])
-            tt_args.extend(["--tensor-type", f"blk\\.{layer_idx}\\.ffn_.*_exps\\.={q_exp}"])
+            tt_args.extend(["--tensor-type", f"blk\\.{layer_idx}\\.attn_={_to_ggml_type(q_attn)}"])
+            tt_args.extend(["--tensor-type", f"blk\\.{layer_idx}\\.ffn_.*_exps\\.={_to_ggml_type(q_exp)}"])
         else:
-            tt_args.extend(["--tensor-type", f"blk\\.{layer_idx}\\.={q_label}"])
+            tt_args.extend(["--tensor-type", f"blk\\.{layer_idx}\\.={_to_ggml_type(q_label)}"])
 
     server_offload_args = _compress_layer_regex(cpu_exp_layers)
 
@@ -293,8 +309,11 @@ def build_quantize_command(
     recipe: QuantRecipe,
     imatrix_path: Path | None = None,
     base_quant: str = "Q4_K_M",
+    allow_requantize: bool = False,
 ) -> list[str]:
     cmd = [str(llama_quantize_bin)]
+    if allow_requantize:
+        cmd.append("--allow-requantize")
     if imatrix_path is not None:
         cmd.extend(["--imatrix", str(imatrix_path)])
     cmd.extend(recipe.tensor_type_args)
@@ -309,6 +328,7 @@ def run_quantize(
     recipe: QuantRecipe,
     imatrix_path: Path | None = None,
     base_quant: str = "Q4_K_M",
+    allow_requantize: bool = False,
 ) -> Path:
     """Execute llama-quantize with the solved mixed-precision recipe and optional imatrix."""
     cmd = build_quantize_command(
@@ -318,6 +338,7 @@ def run_quantize(
         recipe=recipe,
         imatrix_path=imatrix_path,
         base_quant=base_quant,
+        allow_requantize=allow_requantize,
     )
     subprocess.run(cmd, check=True)
     return output_gguf

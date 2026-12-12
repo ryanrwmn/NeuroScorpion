@@ -290,6 +290,7 @@ def calibrate(
     use_imatrix_stats: bool = typer.Option(False, help="Parse llama-imatrix --show-statistics to lock high-kurtosis outlier tensors"),
     execute_quantize: bool = typer.Option(False, help="Execute llama-quantize immediately after solving the recipe"),
     base_quant: str = typer.Option("Q4_K_M", help="Fallback base quant for llama-quantize"),
+    allow_requantize: bool = typer.Option(False, help="Pass --allow-requantize when input GGUF is already quantized"),
     out_recipe: Path = typer.Option(REPO_ROOT / "models" / "mixed_precision_recipe.toml", help="Output recipe TOML"),
 ) -> None:
     """Profile layer sensitivity and solve a hybrid VRAM+RAM mixed-precision recipe."""
@@ -395,6 +396,7 @@ def calibrate(
                 recipe,
                 imatrix_path=imatrix_file,
                 base_quant=base_quant,
+                allow_requantize=allow_requantize,
             )
             console.print(f"[bold green]Quantized checkpoint written to {out_gguf}[/bold green]")
         else:
@@ -405,6 +407,7 @@ def calibrate(
                 recipe,
                 imatrix_path=imatrix_file,
                 base_quant=base_quant,
+                allow_requantize=allow_requantize,
             )
             console.print("\n[bold cyan]Ready-to-run llama-quantize command:[/bold cyan]")
             console.print(" ".join(cmd[:12]) + (" ..." if len(cmd) > 12 else ""))
