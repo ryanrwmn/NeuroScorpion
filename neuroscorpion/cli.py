@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import atexit
+import os
 import subprocess
 import time
 from pathlib import Path
@@ -85,7 +86,10 @@ def proxy(
             "--flash-attn", "on",
         ]
         console.print(f"[cyan]Spawning llama-server:[/cyan] {' '.join(cmd)}")
-        server_proc = subprocess.Popen(cmd)
+        env = os.environ.copy()
+        env["NEUROSCORPION_SHM_TAP"] = "1"
+        env["NEUROSCORPION_LAYERS"] = str(layers)
+        server_proc = subprocess.Popen(cmd, env=env)
         atexit.register(lambda: server_proc.terminate() if server_proc and server_proc.poll() is None else None)
 
         # Wait up to 30s for llama-server /health
