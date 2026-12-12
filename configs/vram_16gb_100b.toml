@@ -1,9 +1,11 @@
 [budget]
-name = "vram_16gb_100b_mixed"
+name = "vram_16gb_ram_32gb_100b_moe"
 target_vram_gb = 14.5          # Leaves ~1.5 GB headroom for KV cache + CUDA context on 16 GB GPU
+target_ram_gb = 26.0           # Leaves ~6.0 GB headroom for OS + proxy on 32 GB DDR5 host
 total_params_b = 100.0
-kv_cache_reserve_gb = 1.5
-optuna_trials = 80
+embed_fraction = 0.04          # ~4% of total params in token_embd + output head
+moe_expert_fraction = 0.82     # ~82% of layer params in MoE experts (0.0 for dense models)
+optuna_trials = 160
 
 [locks]
 # Always protect embeddings, output head, and MoE router gates
@@ -12,21 +14,25 @@ output = "Q6_K"
 ffn_gate_inp = "Q8_0"
 
 [region_bounds.R1_LEXICAL]
-min_quant = "Q5_K_M"
-max_quant = "Q8_0"
-sensitivity_weight = 1.6
-
-[region_bounds.R2_COMMON_SENSE]
 min_quant = "Q4_K_M"
 max_quant = "Q6_K"
+sensitivity_weight = 1.6
+allow_cpu_experts = true
+
+[region_bounds.R2_COMMON_SENSE]
+min_quant = "Q3_K_M"
+max_quant = "Q6_K"
 sensitivity_weight = 1.8
+allow_cpu_experts = true
 
 [region_bounds.R3_LOGIC_BANKS]
 min_quant = "IQ2_XXS"
 max_quant = "Q5_K_M"
 sensitivity_weight = 1.2
+allow_cpu_experts = true
 
 [region_bounds.R4_SYNTHESIS]
-min_quant = "Q5_K_M"
-max_quant = "Q8_0"
+min_quant = "Q4_K_M"
+max_quant = "Q6_K"
 sensitivity_weight = 1.5
+allow_cpu_experts = true

@@ -140,16 +140,18 @@ def gui(
 @app.command()
 def calibrate(
     model: Optional[Path] = typer.Option(None, "--model", "-m", help="Local GGUF checkpoint to profile/quantize"),
-    budget: Path = typer.Option(REPO_ROOT / "configs" / "vram_16gb_100b.toml", help="VRAM budget profile TOML"),
-    target_vram_gb: Optional[float] = typer.Option(None, help="Override target VRAM budget in GB"),
+    budget: Path = typer.Option(REPO_ROOT / "configs" / "vram_16gb_100b.toml", help="VRAM+RAM budget profile TOML"),
+    target_vram_gb: Optional[float] = typer.Option(None, help="Override target GPU VRAM budget in GB"),
+    target_ram_gb: Optional[float] = typer.Option(None, help="Override target system RAM offload budget in GB"),
     params_b: Optional[float] = typer.Option(None, help="Override model parameter count in billions (e.g. 3.0, 27.0, 100.0)"),
+    moe_fraction: Optional[float] = typer.Option(None, help="Fraction of layer weights in MoE experts (0.0 for dense, ~0.82 for MoE)"),
     layers: int = typer.Option(36, help="Model transformer layer count"),
     server_url: str = typer.Option("http://127.0.0.1:8080", help="Running llama-server URL (with SHM tap)"),
     live_probe: bool = typer.Option(False, help="Run contrastive probes live against llama-server + /dev/shm"),
     gen_imatrix: bool = typer.Option(False, help="Run llama-imatrix on contrastive probe corpus"),
     out_recipe: Path = typer.Option(REPO_ROOT / "models" / "mixed_precision_recipe.toml", help="Output recipe TOML"),
 ) -> None:
-    """Profile layer sensitivity and solve a VRAM-constrained mixed-precision recipe."""
+    """Profile layer sensitivity and solve a hybrid VRAM+RAM mixed-precision recipe."""
     from neuroscorpion.calib.precision_solver import (
         build_quantize_command,
         run_imatrix,
@@ -170,31 +172,45 @@ def calibrate(
         sensitivities=sensitivities,
         budget_config_path=budget,
         target_vram_gb_override=target_vram_gb,
+        target_ram_gb_override=target_ram_gb,
         total_params_b_override=params_b,
+        moe_expert_fraction_override=moe_fraction,
     )
     save_recipe(recipe, out_recipe)
 
-    table = Table(title=f"Mixed-Precision Calibration Recipe ({recipe.estimated_model_gb:.2f} / {recipe.target_vram_gb:.2f} GB)")
+    title = (
+        f"Hybrid Calibration Recipe | VRAM {recipe.estimated_vram_gb:.2f}/{recipe.target_vram_gb:.2f} GB "
+        f"| RAM {recipe.estimated_ram_gb:.2f}/{recipe.target_ram_gb:.2f} GB"
+    )
+    table = Table(title=title)
     table.add_column("Region", style="cyan")
     table.add_column("Layers")
-    table.add_column("Avg Sensitivity", justify="right")
-    table.add_column("Assigned Quants", style="bold green")
+    table.add_column("Avg Sens.", justify="right")
+    table.add_column("Attn / Exp Quants", style="bold green")
+    table.add_column("Placement", style="yellow")
 
-    by_region: dict[str, list[tuple[int, float, str]]] = {}
+    by_region: dict[str, list[tuple[int, float, str, str]]] = {}
     for s in sensitivities:
-        by_region.setdefault(s.region_id, []).append((s.layer_idx, s.sensitivity, recipe.layer_quants[s.layer_idx]))
+        by_region.setdefault(s.region_id, []).append(
+            (s.layer_idx, s.sensitivity, recipe.layer_quants[s.layer_idx], recipe.layer_placements[s.layer_idx])
+        )
 
     for rid, items in by_region.items():
         idxs = [x[0] for x in items]
         avg_s = sum(x[1] for x in items) / len(items)
         quants = sorted({x[2] for x in items})
-        table.add_row(rid, f"{min(idxs)}-{max(idxs)}", f"{avg_s:.3f}", ", ".join(quants))
+        places = sorted({x[3] for x in items})
+        table.add_row(rid, f"{min(idxs)}-{max(idxs)}", f"{avg_s:.3f}", ", ".join(quants), ", ".join(places))
 
     console.print(table)
     console.print(
         f"[green]Saved recipe:[/green] {out_recipe} "
-        f"(avg [bold]{recipe.avg_bpw} bpw[/bold], distortion {recipe.distortion_score})"
+        f"(total [bold]{recipe.estimated_model_gb:.2f} GB[/bold], avg [bold]{recipe.avg_bpw} bpw[/bold], distortion {recipe.distortion_score})"
     )
+
+    if recipe.server_offload_args:
+        console.print("\n[bold yellow]llama-server hybrid MoE offload flags (-ngl 99 keeps attention on GPU):[/bold yellow]")
+        console.print("llama-server -ngl 99 " + " ".join(recipe.server_offload_args))
 
     imatrix_file: Optional[Path] = None
     if gen_imatrix:
