@@ -1,0 +1,35 @@
+[meta]
+name = "default_4_region_schema"
+version = "0.1.0"
+
+[[regions]]
+id = "R1_LEXICAL"
+label = "Sensory & Token Intake"
+depth_start = 0.00
+depth_end = 0.15
+target_quant = "Q6_K"
+color = "#38bdf8"
+
+[[regions]]
+id = "R2_COMMON_SENSE"
+label = "World Model & Common Sense Manifold"
+depth_start = 0.15
+depth_end = 0.45
+target_quant = "Q5_K_M"
+color = "#34d399"
+
+[[regions]]
+id = "R3_LOGIC_BANKS"
+label = "Symbolic Logic & MoE Routing"
+depth_start = 0.45
+depth_end = 0.80
+target_quant = "Q3_K_M / Q8_0 gates / IQ2_XXS experts"
+color = "#f59e0b"
+
+[[regions]]
+id = "R4_SYNTHESIS"
+label = "Executive Output & Schema Formatting"
+depth_start = 0.80
+depth_end = 1.00
+target_quant = "Q6_K"
+color = "#a855f7"

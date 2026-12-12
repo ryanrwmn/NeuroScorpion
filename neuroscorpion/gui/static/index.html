@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NeuroScorpion // 4D Neural Scope</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #060911;
+      color: #e2e8f0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      overflow: hidden;
+      display: grid;
+      grid-template-columns: 1fr 320px;
+      grid-template-rows: 48px 1fr 72px;
+      height: 100vh;
+    }
+    header {
+      grid-column: 1 / -1;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 16px;
+      background: #0d1321;
+      border-bottom: 1px solid #1e293b;
+      font-size: 13px;
+    }
+    .badge {
+      padding: 3px 8px;
+      border-radius: 4px;
+      background: #1e293b;
+      color: #38bdf8;
+      font-weight: 600;
+    }
+    .badge.live { background: #064e3b; color: #34d399; }
+    #viewport {
+      grid-column: 1;
+      grid-row: 2;
+      position: relative;
+      width: 100%;
+      height: 100%;
+    }
+    aside {
+      grid-column: 2;
+      grid-row: 2;
+      background: #0b101d;
+      border-left: 1px solid #1e293b;
+      padding: 14px;
+      overflow-y: auto;
+      font-size: 12px;
+    }
+    .card {
+      background: #111827;
+      border: 1px solid #1f2937;
+      border-radius: 6px;
+      padding: 10px;
+      margin-bottom: 10px;
+    }
+    .card h3 {
+      font-size: 12px;
+      color: #94a3b8;
+      margin-bottom: 6px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .region-row {
+      display: flex;
+      justify-content: space-between;
+      margin: 4px 0;
+    }
+    .bar-bg {
+      height: 6px;
+      background: #1e293b;
+      border-radius: 3px;
+      overflow: hidden;
+      margin-bottom: 8px;
+    }
+    .bar-fill { height: 100%; width: 0%; transition: width 0.12s linear; }
+    footer {
+      grid-column: 1 / -1;
+      grid-row: 3;
+      background: #0d1321;
+      border-top: 1px solid #1e293b;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 0 16px;
+      font-size: 12px;
+    }
+    button {
+      background: #1e293b;
+      color: #e2e8f0;
+      border: 1px solid #334155;
+      border-radius: 4px;
+      padding: 6px 12px;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    button.active { background: #0284c7; border-color: #38bdf8; }
+    #scrubber { flex: 1; accent-color: #38bdf8; }
+    #token-preview {
+      max-height: 110px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #cbd5e1;
+      line-height: 1.4;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <header>
+    <div><strong>NeuroScorpion</strong> // 4D Neural Scope (X: Logic Bank · Y: Depth · Z: Cluster · T: Token)</div>
+    <div style="display:flex; gap:10px; align-items:center;">
+      <span id="vram-pill" class="badge">VRAM: --</span>
+      <span id="tps-pill" class="badge">TPS: 0.0</span>
+      <span id="conn-pill" class="badge">CONNECTING</span>
+    </div>
+  </header>
+
+  <div id="viewport"></div>
+
+  <aside>
+    <div class="card">
+      <h3>Active Frame (T)</h3>
+      <div id="frame-meta">Waiting for inference stream...</div>
+    </div>
+    <div class="card">
+      <h3>Regions (R1–R4)</h3>
+      <div id="region-bars"></div>
+    </div>
+    <div class="card">
+      <h3>Selected Node Inspector</h3>
+      <div id="node-inspector">Click any 3D node in the topology to inspect its region, depth, and quant target.</div>
+    </div>
+    <div class="card">
+      <h3>Token Stream</h3>
+      <div id="token-preview"></div>
+    </div>
+  </aside>
+
+  <footer>
+    <button id="live-btn" class="active">LIVE</button>
+    <span>T = <strong id="step-label">0</strong> / <span id="step-max">0</span></span>
+    <input id="scrubber" type="range" min="0" max="0" value="0" />
+  </footer>
+
+  <script>window.NEUROSCORPION_WS_URL = "__WS_URL__";</script>
+  <script type="module" src="/static/scope4d.js"></script>
+</body>
+</html>

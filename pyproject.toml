@@ -1,36 +1,40 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
 [project]
 name = "neuroscorpion"
 version = "0.1.0"
-description = "Add your description here"
+description = "Open-Source 4D Neural Telemetry & Mixed-Precision Engine"
 readme = "README.md"
-authors = [
-    { name = "ryanrwmn", email = "ryanrahman360@gmail.com" }
-]
 requires-python = ">=3.12"
 dependencies = [
-    "fastapi>=0.168.0",
-    "httpx>=0.29.0",
-    "numpy>=2.5.5",
-    "optuna>=5.1.0",
-    "psutil>=7.2.2",
-    "rich>=15.0.0",
-    "scipy>=1.18.1",
-    "textual>=8.2.8",
-    "tomli-w>=1.2.0",
-    "typer>=0.29.3",
-    "uvicorn[standard]>=0.56.0",
-    "websockets>=17.4",
+    "fastapi>=0.115.0",
+    "httpx>=0.27.0",
+    "numpy>=2.0.0",
+    "optuna>=4.0.0",
+    "psutil>=6.0.0",
+    "rich>=13.9.0",
+    "scipy>=1.14.0",
+    "textual>=1.0.0",
+    "tomli-w>=1.1.0",
+    "typer>=0.12.0",
+    "uvicorn[standard]>=0.32.0",
+    "websockets>=13.0",
 ]
 
 [project.scripts]
-neuroscorpion = "neuroscorpion:main"
-
-[build-system]
-requires = ["uv_build>=0.13.14,<0.14.0"]
-build-backend = "uv_build"
+neuroscorpion = "neuroscorpion.cli:app"
 
 [dependency-groups]
 dev = [
-    "pytest>=9.2.0",
-    "ruff>=0.17.7",
+    "pytest>=8.3.0",
+    "ruff>=0.7.0",
 ]
+
+[tool.hatch.build.targets.wheel]
+packages = ["neuroscorpion"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
