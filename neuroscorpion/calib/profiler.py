@@ -59,15 +59,84 @@ class LayerSensitivity:
     active_experts: list[int] = field(default_factory=list)
 
 
-def export_calibration_corpus(output_path: Path) -> Path:
-    """Write contrastive probes as a plain-text corpus for llama-imatrix."""
-    lines: list[str] = []
+CALIBRATION_PASSAGES: list[str] = [
+    """[COMMON_SENSE // PHYSICAL CAUSALITY]
+When a sealed glass jar filled with warm air is placed into an ice bath, the temperature of the trapped air drops, reducing the average kinetic energy of the gas molecules. Because the jar is rigid and its volume remains constant, the internal pressure decreases proportionally to the absolute temperature according to Gay-Lussac's law. This pressure differential causes atmospheric pressure outside the jar to push inward on the metal lid, making it significantly harder to twist open until the jar warms back up or the seal is broken with a utensil. By contrast, a thin plastic bottle placed in the same ice bath partially collapses inward because its flexible walls yield to the external atmospheric force.""",
+    """[COMMON_SENSE // EVERYDAY PLANNING]
+A commuter leaves home at 7:15 AM for an 8:00 AM meeting located 18 miles away. Normally the highway drive takes 25 minutes, leaving 20 minutes of buffer for parking and walking to the lobby. Today a heavy rainstorm reduces visibility and slows average highway speed from 45 mph to 24 mph. At 24 mph, covering 18 miles requires 45 minutes of driving alone, meaning the commuter will arrive at the parking garage at 8:00 AM and miss the start of the meeting unless they leave earlier, take an alternate transit route, or notify the organizers before departing.""",
+    """[SYMBOLIC_LOGIC // DEDUCTIVE REASONING]
+Consider a formal system with propositions P, Q, R, and S. Assume the following premises hold simultaneously: (1) P -> Q, (2) Q -> (R and S), (3) not S. By modus tollens applied to premise (3) and the conjunction in premise (2), since S is false, the conjunction (R and S) must also be false. Therefore Q must be false. Applying modus tollens again to premise (1) yields not P. Notice that nothing in these premises determines the truth value of R: R may be either true or false without creating a contradiction, because a conjunction is falsified as soon as at least one conjunct is false.""",
+    """[SYMBOLIC_LOGIC // QUANTITATIVE INVARIANTS]
+In any finite undirected graph G = (V, E), the sum of the degrees of all vertices equals twice the number of edges: sum_{v in V} deg(v) = 2|E|. An immediate corollary is the handshaking lemma: the number of vertices of odd degree must be even. Suppose a network topology has 11 routers and an engineer proposes connecting every router to exactly 3 other routers for redundancy. The sum of degrees would be 11 * 3 = 33, which is odd and therefore impossible. To achieve 3-regularity, the network must contain an even number of routers, such as 10 or 12.""",
+    """[CODE // SYSTEMS & CONCURRENCY (RUST)]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub struct RingBuffer<T, const N: usize> {
+    slots: [std::cell::UnsafeCell<std::mem::MaybeUninit<T>>; N],
+    head: AtomicU64,
+    tail: AtomicU64,
+}
+
+impl<T, const N: usize> RingBuffer<T, N> {
+    pub fn try_push(&self, value: T) -> Result<(), T> {
+        let head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) >= N as u64 {
+            return Err(value);
+        }
+        let idx = (head as usize) % N;
+        unsafe { (*self.slots[idx].get()).write(value); }
+        self.head.store(head.wrapping_add(1), Ordering::Release);
+        Ok(())
+    }
+}
+Why does try_push use Ordering::Release on head.store and Ordering::Acquire on tail.load? Release guarantees that the non-atomic write into slots[idx] happens-before the consumer observes the incremented head index, preventing data races on weakly ordered architectures like ARM64.""",
+    """[CODE // NUMERICAL STABILITY (PYTHON)]
+import numpy as np
+
+def log_softmax(logits: np.ndarray, axis: int = -1) -> np.ndarray:
+    shifted = logits - np.max(logits, axis=axis, keepdims=True)
+    log_sum_exp = np.log(np.sum(np.exp(shifted), axis=axis, keepdims=True))
+    return shifted - log_sum_exp
+
+def kl_divergence_from_logits(p_logits: np.ndarray, q_logits: np.ndarray) -> float:
+    log_p = log_softmax(p_logits)
+    log_q = log_softmax(q_logits)
+    p = np.exp(log_p)
+    return float(np.sum(p * (log_p - log_q)))
+Subtracting the row maximum before exponentiation prevents float32 overflow when raw transformer logits exceed 88.7, while preserving exact mathematical equivalence because the constant shift cancels inside the ratio.""",
+    """[SYNTHESIS // QUANTIZATION & SUPERPOSITION]
+Neural networks represent more features than they have orthogonal dimensions by packing sparse concepts into almost-orthogonal directions—a phenomenon called superposition. Aggressive uniform 2-bit quantization introduces isotropic rounding noise that disproportionately collapses low-norm polysemantic directions in mid-depth residual streams and corrupts high-kurtosis outlier channels in attention value projections and FFN down-projections. By profiling per-tensor kurtosis and activation energy with an importance matrix, mixed-precision allocation locks sensitive embeddings, router gates, and outlier channels at 6-bit or 8-bit precision while compressing redundant MoE experts to 2-bit blocks.""",
+    """[SYNTHESIS // STRUCTURED SCHEMA OUTPUT]
+{
+  "pipeline": "neuroscorpion-mixed-precision",
+  "regions": [
+    {"id": "R1_LEXICAL", "depth": [0.0, 0.15], "priority": "high", "target_bpw": 6.56},
+    {"id": "R2_COMMON_SENSE", "depth": [0.15, 0.45], "priority": "critical", "target_bpw": 5.69},
+    {"id": "R3_LOGIC_BANKS", "depth": [0.45, 0.80], "priority": "adaptive_moe", "target_bpw": 2.63},
+    {"id": "R4_SYNTHESIS", "depth": [0.80, 1.0], "priority": "high", "target_bpw": 6.56}
+  ],
+  "invariants": {"preserve_router_gates": "Q8_0", "preserve_outliers": "Q6_K"}
+}""",
+]
+
+
+def export_calibration_corpus(output_path: Path, min_chars: int = 20000) -> Path:
+    """Write multi-domain contrastive probes + rich passages (>= 4096 tokens) for llama-imatrix."""
+    blocks: list[str] = []
     for domain, pairs in CONTRASTIVE_PROBES.items():
         for pos, neg in pairs:
-            lines.append(f"[{domain.upper()} PROBE A]\n{pos}\n")
-            lines.append(f"[{domain.upper()} PROBE B]\n{neg}\n")
+            blocks.append(f"[{domain.upper()} PROBE A]\n{pos}")
+            blocks.append(f"[{domain.upper()} PROBE B]\n{neg}")
+    blocks.extend(CALIBRATION_PASSAGES)
+
+    # Repeat diverse multi-domain blocks if needed so llama-imatrix always has >= 8 full 512-token chunks
+    corpus_parts = list(blocks)
+    while sum(len(x) for x in corpus_parts) < min_chars:
+        corpus_parts.extend(CALIBRATION_PASSAGES)
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text("\n".join(lines), encoding="utf-8")
+    output_path.write_text("\n\n".join(corpus_parts) + "\n", encoding="utf-8")
     return output_path
 
 

@@ -285,7 +285,11 @@ def calibrate(
     layers: int = typer.Option(36, help="Model transformer layer count"),
     server_url: str = typer.Option("http://127.0.0.1:8080", help="Running llama-server URL (with SHM tap)"),
     live_probe: bool = typer.Option(False, help="Run contrastive probes live against llama-server + /dev/shm"),
+    imatrix: Optional[Path] = typer.Option(None, help="Existing .imatrix GGUF to read kurtosis/energy stats from"),
     gen_imatrix: bool = typer.Option(False, help="Run llama-imatrix on contrastive probe corpus"),
+    use_imatrix_stats: bool = typer.Option(False, help="Parse llama-imatrix --show-statistics to lock high-kurtosis outlier tensors"),
+    execute_quantize: bool = typer.Option(False, help="Execute llama-quantize immediately after solving the recipe"),
+    base_quant: str = typer.Option("Q4_K_M", help="Fallback base quant for llama-quantize"),
     out_recipe: Path = typer.Option(REPO_ROOT / "models" / "mixed_precision_recipe.toml", help="Output recipe TOML"),
 ) -> None:
     """Profile layer sensitivity and solve a hybrid VRAM+RAM mixed-precision recipe."""
@@ -305,6 +309,36 @@ def calibrate(
         console.print("[yellow]Using analytical depth-prior sensitivity profile (pass --live-probe with llama-server running for /dev/shm capture).[/yellow]")
         sensitivities = profiler.profile_prior()
 
+    from neuroscorpion.calib.imatrix_stats import (
+        detect_outlier_tensor_locks,
+        fuse_imatrix_into_sensitivities,
+        parse_imatrix_statistics,
+        run_imatrix_statistics,
+    )
+    from neuroscorpion.calib.precision_solver import run_quantize
+
+    imatrix_file: Optional[Path] = imatrix
+    if gen_imatrix:
+        if model is None or not model.exists():
+            console.print("[red]--gen-imatrix requires a valid --model path.[/red]")
+            raise typer.Exit(1)
+        corpus_path = REPO_ROOT / "models" / "contrastive_corpus.txt"
+        export_calibration_corpus(corpus_path)
+        imatrix_file = model.with_suffix(".imatrix")
+        console.print(f"[cyan]Running llama-imatrix -> {imatrix_file}[/cyan]")
+        run_imatrix(LLAMA_BIN_DIR / "llama-imatrix", model, corpus_path, imatrix_file)
+
+    outlier_locks: dict[str, str] = {}
+    if use_imatrix_stats and imatrix_file is not None and imatrix_file.exists():
+        console.print(f"[cyan]Parsing kurtosis & energy statistics from {imatrix_file}...[/cyan]")
+        raw_stats = run_imatrix_statistics(LLAMA_BIN_DIR / "llama-imatrix", imatrix_file, model_path=model)
+        parsed = parse_imatrix_statistics(raw_stats)
+        outlier_locks = detect_outlier_tensor_locks(parsed)
+        sensitivities = fuse_imatrix_into_sensitivities(sensitivities, parsed, total_layers=layers)
+        console.print(
+            f"[green]Parsed {len(parsed)} tensors; locked {len(outlier_locks)} high-kurtosis outlier tensors at Q6_K.[/green]"
+        )
+
     recipe = solve_mixed_precision(
         sensitivities=sensitivities,
         budget_config_path=budget,
@@ -312,6 +346,7 @@ def calibrate(
         target_ram_gb_override=target_ram_gb,
         total_params_b_override=params_b,
         moe_expert_fraction_override=moe_fraction,
+        outlier_tensor_locks=outlier_locks,
     )
     save_recipe(recipe, out_recipe)
 
@@ -349,28 +384,69 @@ def calibrate(
         console.print("\n[bold yellow]llama-server hybrid MoE offload flags (-ngl 99 keeps attention on GPU):[/bold yellow]")
         console.print("llama-server -ngl 99 " + " ".join(recipe.server_offload_args))
 
-    imatrix_file: Optional[Path] = None
-    if gen_imatrix:
-        if model is None or not model.exists():
-            console.print("[red]--gen-imatrix requires a valid --model path.[/red]")
-            raise typer.Exit(1)
-        corpus_path = REPO_ROOT / "models" / "contrastive_corpus.txt"
-        export_calibration_corpus(corpus_path)
-        imatrix_file = model.with_suffix(".imatrix")
-        console.print(f"[cyan]Running llama-imatrix -> {imatrix_file}[/cyan]")
-        run_imatrix(LLAMA_BIN_DIR / "llama-imatrix", model, corpus_path, imatrix_file)
-
     if model is not None:
         out_gguf = model.with_name(f"{model.stem}-neuroscorpion-mixed.gguf")
-        cmd = build_quantize_command(
-            LLAMA_BIN_DIR / "llama-quantize",
-            model,
-            out_gguf,
-            recipe,
-            imatrix_path=imatrix_file,
-        )
-        console.print("\n[bold cyan]Ready-to-run llama-quantize command:[/bold cyan]")
-        console.print(" ".join(cmd[:12]) + (" ..." if len(cmd) > 12 else ""))
+        if execute_quantize:
+            console.print(f"[cyan]Executing llama-quantize -> {out_gguf}[/cyan]")
+            run_quantize(
+                LLAMA_BIN_DIR / "llama-quantize",
+                model,
+                out_gguf,
+                recipe,
+                imatrix_path=imatrix_file,
+                base_quant=base_quant,
+            )
+            console.print(f"[bold green]Quantized checkpoint written to {out_gguf}[/bold green]")
+        else:
+            cmd = build_quantize_command(
+                LLAMA_BIN_DIR / "llama-quantize",
+                model,
+                out_gguf,
+                recipe,
+                imatrix_path=imatrix_file,
+                base_quant=base_quant,
+            )
+            console.print("\n[bold cyan]Ready-to-run llama-quantize command:[/bold cyan]")
+            console.print(" ".join(cmd[:12]) + (" ..." if len(cmd) > 12 else ""))
+
+
+@app.command()
+def benchmark(
+    baseline_profile: Path = typer.Option(..., help="Baseline sensitivity JSON/NPZ or save target"),
+    layers: int = typer.Option(36, help="Model transformer layer count"),
+    server_url: str = typer.Option("http://127.0.0.1:8080", help="Running llama-server URL with /dev/shm tap"),
+    record_baseline: bool = typer.Option(False, help="Record current server layer energies as baseline NPZ"),
+) -> None:
+    """Record baseline or score current quantized model's Superposition Integrity (Cosine Drift, CKA, SNR)."""
+    import numpy as np
+    from neuroscorpion.calib.profiler import ContrastiveProfiler
+    from neuroscorpion.core.superposition_metrics import superposition_integrity_score
+
+    profiler = ContrastiveProfiler(server_url=server_url, total_layers=layers)
+    sens = profiler.profile_live()
+    vec = np.array([s.mean_energy for s in sens], dtype=np.float64)
+
+    if record_baseline:
+        baseline_profile.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(baseline_profile, layer_energies=vec)
+        console.print(f"[green]Recorded baseline profile ({layers} layers) -> {baseline_profile}[/green]")
+        return
+
+    if not baseline_profile.exists():
+        console.print(f"[red]Baseline file not found: {baseline_profile} (run with --record-baseline first)[/red]")
+        raise typer.Exit(1)
+
+    ref = np.load(baseline_profile)["layer_energies"]
+    metrics = superposition_integrity_score(ref, vec)
+
+    table = Table(title="Superposition Integrity Benchmark (Baseline vs. Current)")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Value", style="bold green")
+    table.add_row("Cosine Drift (lower is better)", f"{metrics['cosine_drift']:.6f}")
+    table.add_row("Linear CKA (higher is better)", f"{metrics['linear_cka']:.6f}")
+    table.add_row("Quantization SNR (dB)", f"{metrics['snr_db']:.2f} dB")
+    table.add_row("Superposition Integrity Score", f"{metrics['integrity_score']:.2f} / 100")
+    console.print(table)
 
 
 if __name__ == "__main__":

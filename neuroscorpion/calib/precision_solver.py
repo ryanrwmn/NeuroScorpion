@@ -71,6 +71,7 @@ def solve_mixed_precision(
     total_params_b_override: float | None = None,
     moe_expert_fraction_override: float | None = None,
     n_trials_override: int | None = None,
+    outlier_tensor_locks: dict[str, str] | None = None,
 ) -> QuantRecipe:
     """Jointly optimize per-layer bit-width and GPU/CPU-expert placement under VRAM + RAM budgets."""
     with budget_config_path.open("rb") as f:
@@ -203,6 +204,10 @@ def solve_mixed_precision(
         tt_args.extend(["--tensor-type", f"output\\.weight={locks['output']}"])
     if "ffn_gate_inp" in locks:
         tt_args.extend(["--tensor-type", f"ffn_gate_inp\\.weight={locks['ffn_gate_inp']}"])
+    if outlier_tensor_locks:
+        for t_name, q_type in sorted(outlier_tensor_locks.items()):
+            escaped = t_name.replace(".", "\\.")
+            tt_args.extend(["--tensor-type", f"{escaped}={q_type}"])
 
     for layer_idx in sorted(layer_quants):
         q_label = layer_quants[layer_idx]
@@ -295,3 +300,24 @@ def build_quantize_command(
     cmd.extend(recipe.tensor_type_args)
     cmd.extend([str(input_gguf), str(output_gguf), base_quant])
     return cmd
+
+
+def run_quantize(
+    llama_quantize_bin: Path,
+    input_gguf: Path,
+    output_gguf: Path,
+    recipe: QuantRecipe,
+    imatrix_path: Path | None = None,
+    base_quant: str = "Q4_K_M",
+) -> Path:
+    """Execute llama-quantize with the solved mixed-precision recipe and optional imatrix."""
+    cmd = build_quantize_command(
+        llama_quantize_bin=llama_quantize_bin,
+        input_gguf=input_gguf,
+        output_gguf=output_gguf,
+        recipe=recipe,
+        imatrix_path=imatrix_path,
+        base_quant=base_quant,
+    )
+    subprocess.run(cmd, check=True)
+    return output_gguf
