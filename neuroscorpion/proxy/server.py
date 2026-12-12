@@ -16,7 +16,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from neuroscorpion.core.region_mapper import RegionMapper
 from neuroscorpion.core.telemetry_bus import TelemetryBus, TelemetryFrame
+from pathlib import Path
 from neuroscorpion.proxy.control_bridge import ShmControlWriter
+from neuroscorpion.proxy.steering_bridge import ShmSteeringWriter
 from neuroscorpion.proxy.llamacpp_hook import ShmTelemetryReader, SystemMetricsSampler
 
 
@@ -79,6 +81,7 @@ def create_proxy_app(
     mapper = RegionMapper()
     shm_reader = ShmTelemetryReader()
     ctrl_writer = ShmControlWriter(total_layers=total_layers)
+    steer_writer = ShmSteeringWriter()
     sys_metrics = SystemMetricsSampler(interval_sec=1.0)
     upstream = upstream_url.rstrip("/")
 
@@ -92,6 +95,7 @@ def create_proxy_app(
         await app.state.client.aclose()
         shm_reader.close()
         ctrl_writer.close()
+        steer_writer.close()
 
     app = FastAPI(title="NeuroScorpion Proxy", version="0.1.0", lifespan=lifespan)
     app.add_middleware(
@@ -104,6 +108,7 @@ def create_proxy_app(
     app.state.mapper = mapper
     app.state.shm_reader = shm_reader
     app.state.ctrl_writer = ctrl_writer
+    app.state.steer_writer = steer_writer
 
     def _build_regions(entropy: float, top_prob: float, token_text: str) -> tuple[str, dict[str, Any]]:
         samples = shm_reader.poll_samples()
@@ -145,7 +150,26 @@ def create_proxy_app(
 
     @app.post("/control/reset")
     async def reset_interventions() -> dict[str, Any]:
+        steer_writer.set_state(enabled=False)
         return ctrl_writer.reset()
+
+    @app.get("/control/steering")
+    async def get_steering() -> dict[str, Any]:
+        return steer_writer.status()
+
+    @app.post("/control/steering")
+    async def set_steering(request: Request) -> dict[str, Any]:
+        payload = await request.json()
+        if payload.get("profile_path"):
+            return steer_writer.load_npz(
+                Path(payload["profile_path"]),
+                alpha=float(payload.get("alpha", 1.0)),
+                enable=bool(payload.get("enabled", True)),
+            )
+        return steer_writer.set_state(
+            enabled=payload.get("enabled"),
+            alpha=payload.get("alpha"),
+        )
 
     @app.get("/telemetry/snapshot")
     async def telemetry_snapshot(limit: int = 64) -> dict[str, Any]:

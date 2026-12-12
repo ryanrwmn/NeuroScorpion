@@ -452,5 +452,38 @@ def benchmark(
     console.print(table)
 
 
+
+
+@app.command()
+def steer(
+    profile: Optional[Path] = typer.Option(None, "--profile", "-p", help="Path to .npz steering vector profile"),
+    alpha: float = typer.Option(1.0, help="Steering strength multiplier"),
+    disable: bool = typer.Option(False, help="Disable active directional steering"),
+    proxy_url: str = typer.Option("http://127.0.0.1:8081", help="Running NeuroScorpion proxy URL"),
+    generate_probe: bool = typer.Option(False, help="Generate a tiny deterministic test .npz profile (layers x dim)"),
+    layers: int = typer.Option(36, help="Layer count when using --generate-probe"),
+    dim: int = typer.Option(2048, help="Embedding dimension when using --generate-probe (Qwen2.5-3B = 2048)"),
+) -> None:
+    """Load, arm, or disarm per-layer directional steering vectors via /dev/shm/neuroscorpion_steering."""
+    if generate_probe:
+        import numpy as np
+        from neuroscorpion.calib.manifold_corrector import save_steering_profile
+
+        out = profile or (REPO_ROOT / "models" / "demo_steering.npz")
+        rng = np.random.default_rng(42)
+        vecs = {i: (rng.standard_normal(dim).astype(np.float32) * 0.02) for i in range(layers)}
+        save_steering_profile(vecs, out)
+        console.print(f"[green]Generated probe steering profile ({layers}x{dim}) -> {out}[/green]")
+        profile = out
+
+    payload: dict[str, object] = {"enabled": not disable, "alpha": alpha}
+    if profile is not None:
+        payload["profile_path"] = str(profile.resolve())
+
+    resp = httpx.post(f"{proxy_url.rstrip('/')}/control/steering", json=payload, timeout=10.0)
+    resp.raise_for_status()
+    console.print_json(data=resp.json())
+
+
 if __name__ == "__main__":
     app()

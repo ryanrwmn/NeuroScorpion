@@ -4,6 +4,7 @@
 #include "ggml.h"
 #include "neuroscorpion_control.hpp"
 #include "neuroscorpion_shm_tap.hpp"
+#include "neuroscorpion_steering.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -20,6 +21,7 @@ namespace neuroscorpion {
 struct TapState {
     ShmTapWriter writer;
     ShmControlReader ctrl_reader;
+    ShmSteeringReader steer_reader;
     std::atomic<uint64_t> step{0};
     uint32_t total_layers = 36;
     uint32_t max_layer_seen = 0;
@@ -108,7 +110,14 @@ inline bool ggml_eval_tap_callback(struct ggml_tensor * t, bool ask, void * /*us
         const size_t nbytes = n_embd * sizeof(float);
         ggml_backend_tensor_get(t, st.scratch_f32.data(), offset, nbytes);
 
-        // Live Stage 4 intervention: apply region gain / steering bias / clamp when armed
+        bool dirty = false;
+
+        // 1. Directional manifold steering: h' = h + alpha * delta[layer]
+        if (st.steer_reader.apply(layer_idx, st.scratch_f32.data(), n_embd)) {
+            dirty = true;
+        }
+
+        // 2. Scalar region gain / bias / clamp (4D Scope sliders)
         const ShmControlBlock * ctrl = st.ctrl_reader.get();
         if (ctrl && __atomic_load_n(&ctrl->enabled, __ATOMIC_ACQUIRE) == 1u) {
             const uint32_t layers = ctrl->total_layers > 0 ? ctrl->total_layers : st.total_layers;
@@ -125,8 +134,12 @@ inline bool ggml_eval_tap_callback(struct ggml_tensor * t, bool ask, void * /*us
                     }
                     st.scratch_f32[i] = v;
                 }
-                ggml_backend_tensor_set(t, st.scratch_f32.data(), offset, nbytes);
+                dirty = true;
             }
+        }
+
+        if (dirty) {
+            ggml_backend_tensor_set(t, st.scratch_f32.data(), offset, nbytes);
         }
 
         double sum_sq = 0.0;
