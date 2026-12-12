@@ -179,11 +179,9 @@ def launch(
     override_tensor: Optional[str] = typer.Option(None, "-ot", "--override-tensor", help="Raw llama-server -ot regex"),
     tune_profile: Optional[Path] = typer.Option(None, "--tune-profile", help="Apply winning split/cache settings from a `neuroscorpion tune --out-json` report"),
     ngl: int = typer.Option(99, help="GPU layers to offload"),
-    ctx_size: int = typer.Option(4096, help="Context size"),
     proxy_port: int = typer.Option(8081, help="OpenAI proxy port"),
     gui_port: int = typer.Option(8082, help="4D WebGL Scope HTTP port"),
-    no_gui: bool = typer.Option(False, help="Skip launching the 4D WebGL Scope server"),
-) -> None:
+    no_gui: bool = typer.Option(False, help="Skip launching the 4D WebGL Scope server"),) -> None:
     """One-command stack launcher: llama-server + SSE proxy + 4D Scope + foreground TUI."""
     if not model.exists():
         console.print(f"[red]Model file not found: {model}[/red]")
