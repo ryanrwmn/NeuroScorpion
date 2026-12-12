@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import atexit
+import json
 import os
+import signal
 import subprocess
+import sys
 import time
+import tomllib
 from pathlib import Path
 from typing import Optional
 
@@ -13,6 +17,7 @@ import httpx
 import typer
 import uvicorn
 from rich.console import Console
+from rich.panel import Panel
 from rich.table import Table
 
 from neuroscorpion.proxy.llamacpp_hook import SHM_PATH, SystemMetricsSampler
@@ -27,6 +32,14 @@ console = Console()
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 LLAMA_BIN_DIR = REPO_ROOT / "third_party" / "llama.cpp" / "build" / "bin"
+
+
+def _load_recipe_offload_args(recipe_path: Optional[Path]) -> list[str]:
+    if recipe_path is None or not recipe_path.exists():
+        return []
+    with recipe_path.open("rb") as f:
+        data = tomllib.load(f)
+    return list(data.get("llama_server_offload_args", []))
 
 
 @app.command()
@@ -63,12 +76,21 @@ def proxy(
     port: int = typer.Option(8081, help="Proxy listen port (point IDEs/harnesses here)"),
     upstream: str = typer.Option("http://127.0.0.1:8080", help="Upstream llama-server URL"),
     model: Optional[Path] = typer.Option(None, "--model", "-m", help="Optional local GGUF to auto-spawn llama-server"),
+    recipe: Optional[Path] = typer.Option(None, "--recipe", help="Optional calibration recipe TOML (applies -ot MoE offload flags)"),
     ngl: int = typer.Option(99, help="GPU layers to offload when auto-spawning llama-server"),
     ctx_size: int = typer.Option(4096, help="Context size when auto-spawning llama-server"),
-    layers: int = typer.Option(32, help="Model layer count for R1-R4 depth mapping"),
+    layers: int = typer.Option(36, help="Model layer count for R1-R4 depth mapping"),
 ) -> None:
     """Run the OpenAI-compatible SSE telemetry proxy (optionally spawning llama-server)."""
     server_proc: subprocess.Popen[bytes] | None = None
+
+    def _cleanup(*_args: object) -> None:
+        if server_proc and server_proc.poll() is None:
+            server_proc.terminate()
+            try:
+                server_proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server_proc.kill()
 
     if model is not None:
         llama_server = LLAMA_BIN_DIR / "llama-server"
@@ -88,13 +110,15 @@ def proxy(
             "-ngl", str(ngl),
             "-c", str(ctx_size),
             "--flash-attn", "on",
+            *_load_recipe_offload_args(recipe),
         ]
         console.print(f"[cyan]Spawning llama-server:[/cyan] {' '.join(cmd)}")
         env = os.environ.copy()
         env["NEUROSCORPION_SHM_TAP"] = "1"
         env["NEUROSCORPION_LAYERS"] = str(layers)
         server_proc = subprocess.Popen(cmd, env=env)
-        atexit.register(lambda: server_proc.terminate() if server_proc and server_proc.poll() is None else None)
+        atexit.register(_cleanup)
+        signal.signal(signal.SIGTERM, lambda s, f: (_cleanup(), sys.exit(0)))
 
         for _ in range(60):
             try:
@@ -112,7 +136,10 @@ def proxy(
         f"  Upstream:     {upstream}"
     )
     proxy_app = create_proxy_app(upstream_url=upstream, total_layers=layers)
-    uvicorn.run(proxy_app, host=host, port=port, log_level="info")
+    try:
+        uvicorn.run(proxy_app, host=host, port=port, log_level="info")
+    finally:
+        _cleanup()
 
 
 @app.command()
@@ -135,6 +162,116 @@ def gui(
     from neuroscorpion.gui.backend import run_gui
 
     run_gui(host=host, port=port, ws_url=ws_url)
+
+
+@app.command()
+def launch(
+    model: Path = typer.Option(..., "--model", "-m", help="Local GGUF checkpoint to serve"),
+    recipe: Optional[Path] = typer.Option(None, "--recipe", help="Optional calibration recipe TOML (applies -ot offload flags)"),
+    layers: int = typer.Option(36, help="Model transformer layer count"),
+    ngl: int = typer.Option(99, help="GPU layers to offload"),
+    ctx_size: int = typer.Option(4096, help="Context size"),
+    proxy_port: int = typer.Option(8081, help="OpenAI proxy port"),
+    gui_port: int = typer.Option(8082, help="4D WebGL Scope HTTP port"),
+    no_gui: bool = typer.Option(False, help="Skip launching the 4D WebGL Scope server"),
+) -> None:
+    """One-command stack launcher: llama-server + SSE proxy + 4D Scope + foreground TUI."""
+    if not model.exists():
+        console.print(f"[red]Model file not found: {model}[/red]")
+        raise typer.Exit(1)
+
+    proxy_log = open("/tmp/neuroscorpion_proxy.log", "wb")
+    gui_log = open("/tmp/neuroscorpion_gui.log", "wb")
+    procs: list[subprocess.Popen[bytes]] = []
+
+    try:
+        proxy_cmd = [
+            sys.executable, "-m", "neuroscorpion.cli", "proxy",
+            "--model", str(model),
+            "--layers", str(layers),
+            "--ngl", str(ngl),
+            "--ctx-size", str(ctx_size),
+            "--port", str(proxy_port),
+        ]
+        if recipe is not None:
+            proxy_cmd.extend(["--recipe", str(recipe)])
+
+        procs.append(subprocess.Popen(proxy_cmd, stdout=proxy_log, stderr=subprocess.STDOUT))
+
+        if not no_gui:
+            gui_cmd = [
+                sys.executable, "-m", "neuroscorpion.cli", "gui",
+                "--port", str(gui_port),
+                "--ws-url", f"ws://127.0.0.1:{proxy_port}/ws/telemetry",
+            ]
+            procs.append(subprocess.Popen(gui_cmd, stdout=gui_log, stderr=subprocess.STDOUT))
+
+        # Wait for proxy /health
+        console.print(
+            f"[cyan]Starting NeuroScorpion stack...[/cyan]\n"
+            f"  OpenAI Endpoint: http://127.0.0.1:{proxy_port}/v1\n"
+            f"  4D WebGL Scope:  http://127.0.0.1:{gui_port}\n"
+            f"  Logs:            /tmp/neuroscorpion_proxy.log"
+        )
+        for _ in range(90):
+            try:
+                r = httpx.get(f"http://127.0.0.1:{proxy_port}/health", timeout=0.5)
+                if r.status_code == 200:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+        from neuroscorpion.tui.app import run_tui
+
+        run_tui(ws_url=f"ws://127.0.0.1:{proxy_port}/ws/telemetry")
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.terminate()
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+        proxy_log.close()
+        gui_log.close()
+
+
+@app.command()
+def harness(
+    port: int = typer.Option(8081, help="NeuroScorpion proxy port"),
+    model_name: str = typer.Option("neuroscorpion-local", help="Model alias exposed to IDE harnesses"),
+) -> None:
+    """Print drop-in OpenAI-compatible configs for Continue, Cline/Roo, and OpenCode/Hermes."""
+    base_url = f"http://127.0.0.1:{port}/v1"
+
+    continue_cfg = {
+        "models": [
+            {
+                "title": "NeuroScorpion Local",
+                "provider": "openai",
+                "model": model_name,
+                "apiBase": base_url,
+                "apiKey": "neuroscorpion-local",
+            }
+        ]
+    }
+    cline_cfg = {
+        "apiProvider": "openai",
+        "openAiBaseUrl": base_url,
+        "openAiApiKey": "neuroscorpion-local",
+        "openAiModelId": model_name,
+    }
+    env_snippet = (
+        f"export OPENAI_API_BASE={base_url}\n"
+        f"export OPENAI_BASE_URL={base_url}\n"
+        f"export OPENAI_API_KEY=neuroscorpion-local\n"
+        f"export OPENAI_MODEL={model_name}"
+    )
+
+    console.print(Panel(json.dumps(continue_cfg, indent=2), title="VS Code — Continue (~/.continue/config.json)", border_style="cyan"))
+    console.print(Panel(json.dumps(cline_cfg, indent=2), title="VS Code — Cline / Roo Code (OpenAI Compatible)", border_style="green"))
+    console.print(Panel(env_snippet, title="Terminal Agents — OpenCode / Hermes / Aider", border_style="yellow"))
 
 
 @app.command()
