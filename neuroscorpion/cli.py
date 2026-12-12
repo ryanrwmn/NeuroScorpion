@@ -43,7 +43,11 @@ def status() -> None:
         table.add_row(binary, "[green]OK[/green]" if ok else "[red]MISSING[/red]", str(path))
 
     vram_u, vram_t, ram_u = SystemMetricsSampler(interval_sec=0.0).sample()
-    table.add_row("GPU VRAM", "[green]ONLINE[/green]" if vram_t > 0 else "[yellow]CPU ONLY[/yellow]", f"{vram_u:.0f} / {vram_t:.0f} MiB")
+    table.add_row(
+        "GPU VRAM",
+        "[green]ONLINE[/green]" if vram_t > 0 else "[yellow]CPU ONLY[/yellow]",
+        f"{vram_u:.0f} / {vram_t:.0f} MiB",
+    )
     table.add_row("Host RAM", "[green]OK[/green]", f"{ram_u:.0f} MiB used")
     table.add_row(
         "/dev/shm Tap",
@@ -92,7 +96,6 @@ def proxy(
         server_proc = subprocess.Popen(cmd, env=env)
         atexit.register(lambda: server_proc.terminate() if server_proc and server_proc.poll() is None else None)
 
-        # Wait up to 30s for llama-server /health
         for _ in range(60):
             try:
                 r = httpx.get(f"{upstream.rstrip('/')}/health", timeout=0.5)
@@ -117,11 +120,8 @@ def tui(
     ws_url: str = typer.Option("ws://127.0.0.1:8081/ws/telemetry", help="Proxy telemetry WebSocket URL"),
 ) -> None:
     """Launch the live Textual neural telemetry sidebar."""
-    try:
-        from neuroscorpion.tui.app import run_tui
-    except ImportError as exc:
-        console.print(f"[yellow]TUI module not installed yet (Stage 1B): {exc}[/yellow]")
-        raise typer.Exit(1)
+    from neuroscorpion.tui.app import run_tui
+
     run_tui(ws_url=ws_url)
 
 
@@ -132,12 +132,92 @@ def gui(
     ws_url: str = typer.Option("ws://127.0.0.1:8081/ws/telemetry", help="Proxy telemetry WebSocket URL"),
 ) -> None:
     """Launch the 4D WebGL Neural Scope."""
-    try:
-        from neuroscorpion.gui.backend import run_gui
-    except ImportError as exc:
-        console.print(f"[yellow]4D GUI module not installed yet (Stage 1B): {exc}[/yellow]")
-        raise typer.Exit(1)
+    from neuroscorpion.gui.backend import run_gui
+
     run_gui(host=host, port=port, ws_url=ws_url)
+
+
+@app.command()
+def calibrate(
+    model: Optional[Path] = typer.Option(None, "--model", "-m", help="Local GGUF checkpoint to profile/quantize"),
+    budget: Path = typer.Option(REPO_ROOT / "configs" / "vram_16gb_100b.toml", help="VRAM budget profile TOML"),
+    target_vram_gb: Optional[float] = typer.Option(None, help="Override target VRAM budget in GB"),
+    params_b: Optional[float] = typer.Option(None, help="Override model parameter count in billions (e.g. 3.0, 27.0, 100.0)"),
+    layers: int = typer.Option(36, help="Model transformer layer count"),
+    server_url: str = typer.Option("http://127.0.0.1:8080", help="Running llama-server URL (with SHM tap)"),
+    live_probe: bool = typer.Option(False, help="Run contrastive probes live against llama-server + /dev/shm"),
+    gen_imatrix: bool = typer.Option(False, help="Run llama-imatrix on contrastive probe corpus"),
+    out_recipe: Path = typer.Option(REPO_ROOT / "models" / "mixed_precision_recipe.toml", help="Output recipe TOML"),
+) -> None:
+    """Profile layer sensitivity and solve a VRAM-constrained mixed-precision recipe."""
+    from neuroscorpion.calib.precision_solver import (
+        build_quantize_command,
+        run_imatrix,
+        save_recipe,
+        solve_mixed_precision,
+    )
+    from neuroscorpion.calib.profiler import ContrastiveProfiler, export_calibration_corpus
+
+    profiler = ContrastiveProfiler(server_url=server_url, total_layers=layers)
+    if live_probe:
+        console.print(f"[cyan]Running live contrastive probes against {server_url} (/dev/shm tap)...[/cyan]")
+        sensitivities = profiler.profile_live()
+    else:
+        console.print("[yellow]Using analytical depth-prior sensitivity profile (pass --live-probe with llama-server running for /dev/shm capture).[/yellow]")
+        sensitivities = profiler.profile_prior()
+
+    recipe = solve_mixed_precision(
+        sensitivities=sensitivities,
+        budget_config_path=budget,
+        target_vram_gb_override=target_vram_gb,
+        total_params_b_override=params_b,
+    )
+    save_recipe(recipe, out_recipe)
+
+    table = Table(title=f"Mixed-Precision Calibration Recipe ({recipe.estimated_model_gb:.2f} / {recipe.target_vram_gb:.2f} GB)")
+    table.add_column("Region", style="cyan")
+    table.add_column("Layers")
+    table.add_column("Avg Sensitivity", justify="right")
+    table.add_column("Assigned Quants", style="bold green")
+
+    by_region: dict[str, list[tuple[int, float, str]]] = {}
+    for s in sensitivities:
+        by_region.setdefault(s.region_id, []).append((s.layer_idx, s.sensitivity, recipe.layer_quants[s.layer_idx]))
+
+    for rid, items in by_region.items():
+        idxs = [x[0] for x in items]
+        avg_s = sum(x[1] for x in items) / len(items)
+        quants = sorted({x[2] for x in items})
+        table.add_row(rid, f"{min(idxs)}-{max(idxs)}", f"{avg_s:.3f}", ", ".join(quants))
+
+    console.print(table)
+    console.print(
+        f"[green]Saved recipe:[/green] {out_recipe} "
+        f"(avg [bold]{recipe.avg_bpw} bpw[/bold], distortion {recipe.distortion_score})"
+    )
+
+    imatrix_file: Optional[Path] = None
+    if gen_imatrix:
+        if model is None or not model.exists():
+            console.print("[red]--gen-imatrix requires a valid --model path.[/red]")
+            raise typer.Exit(1)
+        corpus_path = REPO_ROOT / "models" / "contrastive_corpus.txt"
+        export_calibration_corpus(corpus_path)
+        imatrix_file = model.with_suffix(".imatrix")
+        console.print(f"[cyan]Running llama-imatrix -> {imatrix_file}[/cyan]")
+        run_imatrix(LLAMA_BIN_DIR / "llama-imatrix", model, corpus_path, imatrix_file)
+
+    if model is not None:
+        out_gguf = model.with_name(f"{model.stem}-neuroscorpion-mixed.gguf")
+        cmd = build_quantize_command(
+            LLAMA_BIN_DIR / "llama-quantize",
+            model,
+            out_gguf,
+            recipe,
+            imatrix_path=imatrix_file,
+        )
+        console.print("\n[bold cyan]Ready-to-run llama-quantize command:[/bold cyan]")
+        console.print(" ".join(cmd[:12]) + (" ..." if len(cmd) > 12 else ""))
 
 
 if __name__ == "__main__":
