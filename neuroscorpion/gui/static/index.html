@@ -12,7 +12,7 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       overflow: hidden;
       display: grid;
-      grid-template-columns: 1fr 320px;
+      grid-template-columns: 1fr 340px;
       grid-template-rows: 48px 1fr 72px;
       height: 100vh;
     }
@@ -34,6 +34,7 @@
       font-weight: 600;
     }
     .badge.live { background: #064e3b; color: #34d399; }
+    .badge.armed { background: #7f1d1d; color: #fca5a5; }
     #viewport {
       grid-column: 1;
       grid-row: 2;
@@ -46,7 +47,7 @@
       grid-row: 2;
       background: #0b101d;
       border-left: 1px solid #1e293b;
-      padding: 14px;
+      padding: 12px;
       overflow-y: auto;
       font-size: 12px;
     }
@@ -58,7 +59,7 @@
       margin-bottom: 10px;
     }
     .card h3 {
-      font-size: 12px;
+      font-size: 11px;
       color: #94a3b8;
       margin-bottom: 6px;
       text-transform: uppercase;
@@ -77,6 +78,16 @@
       margin-bottom: 8px;
     }
     .bar-fill { height: 100%; width: 0%; transition: width 0.12s linear; }
+    .ctrl-block {
+      border-top: 1px solid #1f2937;
+      padding-top: 6px;
+      margin-top: 6px;
+    }
+    .ctrl-slider {
+      width: 100%;
+      accent-color: #f59e0b;
+      height: 14px;
+    }
     footer {
       grid-column: 1 / -1;
       grid-row: 3;
@@ -93,14 +104,16 @@
       color: #e2e8f0;
       border: 1px solid #334155;
       border-radius: 4px;
-      padding: 6px 12px;
+      padding: 5px 10px;
       cursor: pointer;
       font-family: inherit;
+      font-size: 11px;
     }
     button.active { background: #0284c7; border-color: #38bdf8; }
+    button.armed { background: #b91c1c; border-color: #f87171; }
     #scrubber { flex: 1; accent-color: #38bdf8; }
     #token-preview {
-      max-height: 110px;
+      max-height: 95px;
       overflow-y: auto;
       white-space: pre-wrap;
       word-break: break-word;
@@ -121,6 +134,7 @@
   <header>
     <div><strong>NeuroScorpion</strong> // 4D Neural Scope (X: Logic Bank · Y: Depth · Z: Cluster · T: Token)</div>
     <div style="display:flex; gap:10px; align-items:center;">
+      <span id="arm-pill" class="badge">BYPASS</span>
       <span id="vram-pill" class="badge">VRAM: --</span>
       <span id="tps-pill" class="badge">TPS: 0.0</span>
       <span id="conn-pill" class="badge">CONNECTING</span>
@@ -139,8 +153,16 @@
       <div id="region-bars"></div>
     </div>
     <div class="card">
+      <h3>Live Neural Interventions</h3>
+      <div style="display:flex; gap:8px; margin-bottom:8px;">
+        <button id="arm-btn">ARM INTERVENTIONS</button>
+        <button id="reset-btn">RESET</button>
+      </div>
+      <div id="intervention-controls"></div>
+    </div>
+    <div class="card">
       <h3>Selected Node Inspector</h3>
-      <div id="node-inspector">Click any 3D node in the topology to inspect its region, depth, and quant target.</div>
+      <div id="node-inspector">Click any 3D node to inspect its region, depth, and quant target.</div>
     </div>
     <div class="card">
       <h3>Token Stream</h3>

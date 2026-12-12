@@ -2,6 +2,7 @@
 
 #include "ggml-backend.h"
 #include "ggml.h"
+#include "neuroscorpion_control.hpp"
 #include "neuroscorpion_shm_tap.hpp"
 
 #include <algorithm>
@@ -18,7 +19,9 @@ namespace neuroscorpion {
 
 struct TapState {
     ShmTapWriter writer;
+    ShmControlReader ctrl_reader;
     std::atomic<uint64_t> step{0};
+    uint32_t total_layers = 36;
     uint32_t max_layer_seen = 0;
     bool initialized = false;
     std::mutex mu;
@@ -37,6 +40,7 @@ struct TapState {
             const char * env_layers = std::getenv("NEUROSCORPION_LAYERS");
             uint32_t layers = env_layers ? static_cast<uint32_t>(std::atoi(env_layers)) : total_layers_hint;
             if (layers == 0) layers = 36;
+            total_layers = layers;
             initialized = writer.init(layers);
         }
     }
@@ -62,12 +66,10 @@ inline bool ggml_eval_tap_callback(struct ggml_tensor * t, bool ask, void * /*us
         return false;
     }
 
-    // Phase 1: tell ggml_backend_sched we want to inspect this tensor after compute
     if (ask) {
         return true;
     }
 
-    // Phase 2: tensor is computed; read last-token slice on host
     TapState & st = TapState::instance();
     st.ensure_init();
     if (!st.initialized) return true;
@@ -78,7 +80,6 @@ inline bool ggml_eval_tap_callback(struct ggml_tensor * t, bool ask, void * /*us
         const size_t n_elem = static_cast<size_t>(t->ne[0]);
         if (n_elem > 0 && n_elem <= 64) {
             st.scratch_i32.resize(n_elem);
-            // Offset to the last token row in the batch
             const size_t n_rows = static_cast<size_t>(t->ne[1] > 0 ? t->ne[1] : 1);
             const size_t row_bytes = n_elem * sizeof(int32_t);
             const size_t offset = (n_rows - 1) * static_cast<size_t>(t->nb[1]);
@@ -104,7 +105,29 @@ inline bool ggml_eval_tap_callback(struct ggml_tensor * t, bool ask, void * /*us
 
         st.scratch_f32.resize(n_embd);
         const size_t offset = (n_tokens - 1) * static_cast<size_t>(t->nb[1]);
-        ggml_backend_tensor_get(t, st.scratch_f32.data(), offset, n_embd * sizeof(float));
+        const size_t nbytes = n_embd * sizeof(float);
+        ggml_backend_tensor_get(t, st.scratch_f32.data(), offset, nbytes);
+
+        // Live Stage 4 intervention: apply region gain / steering bias / clamp when armed
+        const ShmControlBlock * ctrl = st.ctrl_reader.get();
+        if (ctrl && __atomic_load_n(&ctrl->enabled, __ATOMIC_ACQUIRE) == 1u) {
+            const uint32_t layers = ctrl->total_layers > 0 ? ctrl->total_layers : st.total_layers;
+            const uint32_t reg = region_index_for_layer(layer_idx, layers);
+            const float gain = ctrl->region_gain[reg];
+            const float clamp_lim = ctrl->region_clamp[reg];
+            const float bias = ctrl->region_bias[reg];
+
+            if (gain != 1.0f || clamp_lim > 0.0f || bias != 0.0f) {
+                for (size_t i = 0; i < n_embd; ++i) {
+                    float v = st.scratch_f32[i] * gain + bias;
+                    if (clamp_lim > 0.0f) {
+                        v = std::clamp(v, -clamp_lim, clamp_lim);
+                    }
+                    st.scratch_f32[i] = v;
+                }
+                ggml_backend_tensor_set(t, st.scratch_f32.data(), offset, nbytes);
+            }
+        }
 
         double sum_sq = 0.0;
         float max_abs = 0.0f;
@@ -115,7 +138,6 @@ inline bool ggml_eval_tap_callback(struct ggml_tensor * t, bool ask, void * /*us
             sum_sq += static_cast<double>(v) * static_cast<double>(v);
         }
         const float rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(n_embd)));
-        // Smoothly normalize RMS into [0, 1] for TUI/4D Scope energy bars
         const float norm_energy = std::tanh(rms / 3.5f);
 
         const int32_t * exp_ptr = nullptr;

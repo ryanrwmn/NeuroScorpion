@@ -1,4 +1,4 @@
-"""OpenAI-compatible SSE reverse proxy + live neural telemetry tap."""
+"""OpenAI-compatible SSE reverse proxy + live neural telemetry & intervention bridge."""
 
 from __future__ import annotations
 
@@ -11,10 +11,12 @@ from typing import Any, AsyncIterator
 
 import httpx
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from neuroscorpion.core.region_mapper import RegionMapper
 from neuroscorpion.core.telemetry_bus import TelemetryBus, TelemetryFrame
+from neuroscorpion.proxy.control_bridge import ShmControlWriter
 from neuroscorpion.proxy.llamacpp_hook import ShmTelemetryReader, SystemMetricsSampler
 
 
@@ -71,11 +73,12 @@ def _synthesize_region_energies(
 def create_proxy_app(
     upstream_url: str = "http://127.0.0.1:8080",
     inject_logprobs: bool = True,
-    total_layers: int = 32,
+    total_layers: int = 36,
 ) -> FastAPI:
     bus = TelemetryBus(maxlen=4096)
     mapper = RegionMapper()
     shm_reader = ShmTelemetryReader()
+    ctrl_writer = ShmControlWriter(total_layers=total_layers)
     sys_metrics = SystemMetricsSampler(interval_sec=1.0)
     upstream = upstream_url.rstrip("/")
 
@@ -88,11 +91,19 @@ def create_proxy_app(
         yield
         await app.state.client.aclose()
         shm_reader.close()
+        ctrl_writer.close()
 
     app = FastAPI(title="NeuroScorpion Proxy", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     app.state.bus = bus
     app.state.mapper = mapper
     app.state.shm_reader = shm_reader
+    app.state.ctrl_writer = ctrl_writer
 
     def _build_regions(entropy: float, top_prob: float, token_text: str) -> tuple[str, dict[str, Any]]:
         samples = shm_reader.poll_samples()
@@ -116,11 +127,25 @@ def create_proxy_app(
             "status": "ok",
             "upstream": upstream,
             "shm_tap_active": shm_reader.active,
+            "interventions_armed": ctrl_writer.state.enabled,
             "steps_recorded": bus.step,
             "vram_used_mb": vram_u,
             "vram_total_mb": vram_t,
             "ram_used_mb": ram_u,
         }
+
+    @app.get("/control/interventions")
+    async def get_interventions() -> dict[str, Any]:
+        return ctrl_writer.state.to_dict()
+
+    @app.post("/control/interventions")
+    async def set_interventions(request: Request) -> dict[str, Any]:
+        payload = await request.json()
+        return ctrl_writer.update(payload)
+
+    @app.post("/control/reset")
+    async def reset_interventions() -> dict[str, Any]:
+        return ctrl_writer.reset()
 
     @app.get("/telemetry/snapshot")
     async def telemetry_snapshot(limit: int = 64) -> dict[str, Any]:
@@ -138,7 +163,6 @@ def create_proxy_app(
         await ws.accept()
         q = bus.subscribe()
         try:
-            # Send recent backlog first so TUI/GUI populates immediately
             for frame in bus.recent(limit=32):
                 await ws.send_json(frame)
             while True:
@@ -147,9 +171,15 @@ def create_proxy_app(
                     await ws.send_json(payload)
                 except asyncio.TimeoutError:
                     vram_u, vram_t, ram_u = sys_metrics.sample()
+                    last = bus.latest()
+                    last_regions = (
+                        last["regions"]
+                        if last and last.get("regions")
+                        else mapper.aggregate_layer_energies({}, total_layers=total_layers)
+                    )
                     hb = bus.heartbeat_frame(
                         model="idle",
-                        regions=mapper.aggregate_layer_energies({}, total_layers=total_layers),
+                        regions=last_regions,
                         vram_used_mb=vram_u,
                         vram_total_mb=vram_t,
                         ram_used_mb=ram_u,

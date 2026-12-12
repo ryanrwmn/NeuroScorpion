@@ -2,6 +2,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 
 const WS_URL = window.NEUROSCORPION_WS_URL || "ws://127.0.0.1:8081/ws/telemetry";
+const PROXY_HTTP = WS_URL.replace(/^ws/, "http").replace(/\/ws\/telemetry$/, "");
 
 const REGIONS = [
   { id: "R1_LEXICAL",      y: -6, color: 0x38bdf8, hex: "#38bdf8" },
@@ -12,6 +13,7 @@ const REGIONS = [
 
 const viewport = document.getElementById("viewport");
 const connPill = document.getElementById("conn-pill");
+const armPill = document.getElementById("arm-pill");
 const vramPill = document.getElementById("vram-pill");
 const tpsPill = document.getElementById("tps-pill");
 const frameMeta = document.getElementById("frame-meta");
@@ -22,6 +24,79 @@ const scrubber = document.getElementById("scrubber");
 const stepLabel = document.getElementById("step-label");
 const stepMax = document.getElementById("step-max");
 const liveBtn = document.getElementById("live-btn");
+const armBtn = document.getElementById("arm-btn");
+const resetBtn = document.getElementById("reset-btn");
+const interventionBox = document.getElementById("intervention-controls");
+
+// Intervention state mirrored with /dev/shm/neuroscorpion_control
+const ctrlState = {
+  enabled: false,
+  regions: Object.fromEntries(REGIONS.map((r) => [r.id, { gain: 1.0, clamp: 0.0, bias: 0.0 }])),
+};
+
+function renderInterventionControls() {
+  armBtn.textContent = ctrlState.enabled ? "ARMED (CLICK TO BYPASS)" : "ARM INTERVENTIONS";
+  armBtn.classList.toggle("armed", ctrlState.enabled);
+  armPill.textContent = ctrlState.enabled ? "ARMED" : "BYPASS";
+  armPill.classList.toggle("armed", ctrlState.enabled);
+
+  interventionBox.innerHTML = "";
+  for (const reg of REGIONS) {
+    const r = ctrlState.regions[reg.id];
+    const div = document.createElement("div");
+    div.className = "ctrl-block";
+    div.innerHTML = `
+      <div class="region-row">
+        <span style="color:${reg.hex}">${reg.id}</span>
+        <span id="lbl-${reg.id}">Gain ${r.gain.toFixed(2)}x · Clamp ${r.clamp > 0 ? r.clamp.toFixed(1) : "OFF"}</span>
+      </div>
+      <input class="ctrl-slider" type="range" min="0.0" max="2.0" step="0.05" value="${r.gain}" data-reg="${reg.id}" data-prop="gain" />
+      <input class="ctrl-slider" type="range" min="0.0" max="15.0" step="0.5" value="${r.clamp}" data-reg="${reg.id}" data-prop="clamp" />
+    `;
+    interventionBox.appendChild(div);
+  }
+
+  interventionBox.querySelectorAll("input").forEach((el) => {
+    el.addEventListener("input", () => {
+      const regId = el.dataset.reg;
+      const prop = el.dataset.prop;
+      ctrlState.regions[regId][prop] = parseFloat(el.value);
+      const r = ctrlState.regions[regId];
+      document.getElementById(`lbl-${regId}`).textContent =
+        `Gain ${r.gain.toFixed(2)}x · Clamp ${r.clamp > 0 ? r.clamp.toFixed(1) : "OFF"}`;
+      pushControlState();
+    });
+  });
+}
+
+async function pushControlState() {
+  try {
+    await fetch(`${PROXY_HTTP}/control/interventions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(ctrlState),
+    });
+  } catch (_) {}
+}
+
+armBtn.addEventListener("click", () => {
+  ctrlState.enabled = !ctrlState.enabled;
+  renderInterventionControls();
+  pushControlState();
+});
+
+resetBtn.addEventListener("click", async () => {
+  ctrlState.enabled = false;
+  for (const reg of REGIONS) {
+    ctrlState.regions[reg.id] = { gain: 1.0, clamp: 0.0, bias: 0.0 };
+  }
+  renderInterventionControls();
+  try {
+    await fetch(`${PROXY_HTTP}/control/reset`, { method: "POST" });
+  } catch (_) {}
+});
+
+renderInterventionControls();
 
 // Three.js scene setup
 const scene = new THREE.Scene();
@@ -48,7 +123,6 @@ const grid = new THREE.GridHelper(22, 22, 0x1e293b, 0x0f172a);
 grid.position.y = -8;
 scene.add(grid);
 
-// Build 3D neural topology: 4 regions (Y) x 4 logic banks (X) x 3 expert/head clusters (Z)
 const nodeMeshes = [];
 const nodeGeo = new THREE.SphereGeometry(0.45, 20, 20);
 const lineMat = new THREE.LineBasicMaterial({ color: 0x1e293b, transparent: true, opacity: 0.45 });
@@ -72,7 +146,6 @@ for (const reg of REGIONS) {
   }
 }
 
-// Vertical inter-region edges
 for (let r = 0; r < REGIONS.length - 1; r++) {
   for (let x = 0; x < 4; x++) {
     for (let z = 0; z < 3; z++) {
@@ -85,7 +158,6 @@ for (let r = 0; r < REGIONS.length - 1; r++) {
   }
 }
 
-// Click-to-inspect raycaster
 const raycaster = new THREE.Raycaster();
 const pointer = new THREE.Vector2();
 let activeFrame = null;
@@ -109,7 +181,6 @@ renderer.domElement.addEventListener("pointerdown", (ev) => {
   }
 });
 
-// 4D Token Timeline History
 const history = [];
 let followLive = true;
 
@@ -155,13 +226,11 @@ function applyFrame(frame, idx) {
   }
   regionBars.innerHTML = barsHtml;
 
-  // Modulate 3D node scale & emissive glow by region energy
   for (const mesh of nodeMeshes) {
     const info = regs[mesh.userData.regionId] || {};
     const energy = Math.max(0.05, Math.min(1.0, Number(info.energy || 0.1)));
     const phase = 1.0 + 0.15 * Math.sin(frame.step * 0.4 + mesh.userData.bank + mesh.userData.cluster);
-    const scale = (0.7 + energy * 1.1) * phase;
-    mesh.scale.setScalar(scale);
+    mesh.scale.setScalar((0.7 + energy * 1.1) * phase);
     mesh.material.emissiveIntensity = 0.2 + energy * 1.4;
   }
 }
