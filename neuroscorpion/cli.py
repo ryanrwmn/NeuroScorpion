@@ -21,6 +21,7 @@ from rich.panel import Panel
 from rich.table import Table
 
 from neuroscorpion.proxy.llamacpp_hook import SHM_PATH, SystemMetricsSampler
+from neuroscorpion.proxy.launcher import LlamaServerConfig, build_llama_server_cmd
 from neuroscorpion.proxy.server import create_proxy_app
 
 app = typer.Typer(
@@ -169,6 +170,13 @@ def launch(
     model: Path = typer.Option(..., "--model", "-m", help="Local GGUF checkpoint to serve"),
     recipe: Optional[Path] = typer.Option(None, "--recipe", help="Optional calibration recipe TOML (applies -ot offload flags)"),
     layers: int = typer.Option(36, help="Model transformer layer count"),
+    ctx_size: int = typer.Option(4096, "--ctx-size", "-c", help="Context window size"),
+    cpu_moe: bool = typer.Option(False, "--cpu-moe", help="Offload all MoE expert weights to system RAM"),
+    n_cpu_moe: Optional[int] = typer.Option(None, "--n-cpu-moe", help="Keep first N layers of MoE experts in system RAM"),
+    moe_cache_mib: int = typer.Option(0, "--moe-cache-mib", help="GPU cache size (MiB) for CPU-resident MoE experts"),
+    kv_quant: Optional[str] = typer.Option(None, "--kv-quant", help="Quantize KV cache (e.g. q8_0) to save VRAM"),
+    fit_off: bool = typer.Option(False, "--fit-off", help="Pass -fit off to llama-server for deterministic tuning"),
+    override_tensor: Optional[str] = typer.Option(None, "-ot", "--override-tensor", help="Raw llama-server -ot regex"),
     ngl: int = typer.Option(99, help="GPU layers to offload"),
     ctx_size: int = typer.Option(4096, help="Context size"),
     proxy_port: int = typer.Option(8081, help="OpenAI proxy port"),

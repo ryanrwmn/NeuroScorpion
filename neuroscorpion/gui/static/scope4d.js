@@ -18,6 +18,7 @@ const vramPill = document.getElementById("vram-pill");
 const tpsPill = document.getElementById("tps-pill");
 const frameMeta = document.getElementById("frame-meta");
 const regionBars = document.getElementById("region-bars");
+const moeRouterBox = document.getElementById("moe-router-box");
 const nodeInspector = document.getElementById("node-inspector");
 const tokenPreview = document.getElementById("token-preview");
 const scrubber = document.getElementById("scrubber");
@@ -226,12 +227,31 @@ function applyFrame(frame, idx) {
   }
   regionBars.innerHTML = barsHtml;
 
+  let moeLines = [];
+  for (const reg of REGIONS) {
+    const exps = (regs[reg.id]?.active_experts || []).slice(0, 8);
+    if (exps.length > 0) {
+      const chips = exps
+        .map((e) => `<span style="display:inline-block;padding:1px 5px;margin:1px 3px 1px 0;border-radius:3px;background:#1e293b;color:${reg.hex};">E${e}</span>`)
+        .join("");
+      moeLines.push(`<div><span style="color:${reg.hex}">${reg.id.slice(0, 2)}</span> ${chips}</div>`);
+    }
+  }
+  if (moeRouterBox) {
+    moeRouterBox.innerHTML = moeLines.length > 0
+      ? moeLines.join("")
+      : "Dense model (no routed experts active)";
+  }
+
   for (const mesh of nodeMeshes) {
     const info = regs[mesh.userData.regionId] || {};
     const energy = Math.max(0.05, Math.min(1.0, Number(info.energy || 0.1)));
+    const exps = info.active_experts || [];
+    const bankHit = exps.some((e) => (e % 4) === mesh.userData.bank);
+    const boost = bankHit ? 1.35 : 1.0;
     const phase = 1.0 + 0.15 * Math.sin(frame.step * 0.4 + mesh.userData.bank + mesh.userData.cluster);
-    mesh.scale.setScalar((0.7 + energy * 1.1) * phase);
-    mesh.material.emissiveIntensity = 0.2 + energy * 1.4;
+    mesh.scale.setScalar((0.7 + energy * 1.1) * phase * boost);
+    mesh.material.emissiveIntensity = (0.2 + energy * 1.4) * (bankHit ? 1.6 : 1.0);
   }
 }
 
