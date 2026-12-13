@@ -1,6 +1,15 @@
+from __future__ import annotations
+
+def _safe_update_cell(table, row_key, col_key, value) -> None:
+    rk = getattr(row_key, "value", row_key)
+    ck = getattr(col_key, "value", col_key)
+    try:
+        table.update_cell(rk, ck, value)
+    except Exception:
+        pass
+
 """Live Textual TUI sidebar for NeuroScorpion neural telemetry."""
 
-from __future__ import annotations
 
 import asyncio
 import json
@@ -72,7 +81,8 @@ class NeuroScorpionTUI(App[None]):
         table = self.query_one("#region-table", DataTable)
         table.border_title = "Functional Neural Regions (R1-R4)"
         table.cursor_type = "none"
-        table.add_columns("Region", "Energy", "Score", "Quant Target", "Experts")
+        for col_name in ("Region", "Energy", "Score", "Quant Target", "Experts"):
+            table.add_column(col_name, key=col_name)
         for rid in REGION_ORDER:
             table.add_row(rid, _energy_bar(0.0), "0.00", "-", "-", key=rid)
 
@@ -123,10 +133,10 @@ class NeuroScorpionTUI(App[None]):
             quant = str(info.get("target_quant", "-"))
             exps = info.get("active_experts") or []
             exp_str = ",".join(str(e) for e in exps[:6]) if exps else "-"
-            table.update_cell(rid, "Energy", _energy_bar(energy))
-            table.update_cell(rid, "Score", f"{energy:.2f}")
-            table.update_cell(rid, "Quant Target", quant)
-            table.update_cell(rid, "Experts", exp_str)
+            _safe_update_cell(table, rid, "Energy", _energy_bar(energy))
+            _safe_update_cell(table, rid, "Score", f"{energy:.2f}")
+            _safe_update_cell(table, rid, "Quant Target", quant)
+            _safe_update_cell(table, rid, "Experts", exp_str)
 
         tok = frame.get("token") or ""
         if tok:
