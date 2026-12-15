@@ -226,3 +226,4 @@ models/
 *.gguf
 *.imatrix
 /dev/shm/
+calibration/
